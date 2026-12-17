@@ -20,6 +20,13 @@
  *      github_username, and github_token_encrypted on the profile row
  *   6. Clear the state cookie and redirect to /app?github=connected
  *
+ * Partial GitHub setup:
+ *   When GitHub redirects with `installation_id`/`setup_action` but no `code`
+ *   (e.g. the user installed the App but the OAuth authorisation was denied or
+ *   abandoned), the callback must not fail with `missing_code`. Instead it
+ *   clears the state cookie and redirects to /app?github=partial so the UI can
+ *   prompt the user to finish connecting their GitHub account.
+ *
  * Error redirects:
  *   /app?github=error&reason=<reason>
  *
@@ -54,14 +61,28 @@ function redirectError(base: string, reason: string): NextResponse {
     return NextResponse.redirect(`${base}/app?github=error&reason=${reason}`);
 }
 
+function redirectPartial(base: string): NextResponse {
+    const response = NextResponse.redirect(`${base}/app?github=partial`);
+    response.cookies.set(STATE_COOKIE, '', { maxAge: 0, path: '/' });
+    return response;
+}
+
 export async function GET(req: NextRequest): Promise<NextResponse> {
     const { searchParams, origin } = new URL(req.url);
 
     const code = searchParams.get('code');
     const state = searchParams.get('state');
+    const installationId = searchParams.get('installation_id');
+    const setupAction = searchParams.get('setup_action');
 
     // ── 1. Require code ───────────────────────────────────────────────────────
+    // A GitHub App installation redirect carries installation_id/setup_action
+    // but no OAuth code. Treat that as a partial setup rather than an error so
+    // the user can complete the OAuth connection from the app.
     if (!code) {
+        if (installationId || setupAction) {
+            return redirectPartial(origin);
+        }
         return redirectError(origin, 'missing_code');
     }
 
