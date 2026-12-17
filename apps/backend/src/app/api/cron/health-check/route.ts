@@ -23,10 +23,14 @@ async function handleHealthCheck(req: NextRequest) {
             job: JOB_NAME,
         });
         const startedAt = Date.now();
-        const HEALTH_CHECK_BUDGET_MS = parseInt(
+        const parsedBudget = parseInt(
             process.env.HEALTH_CHECK_BUDGET_MS || '60000',
             10
         );
+        const HEALTH_CHECK_BUDGET_MS =
+            Number.isFinite(parsedBudget) && parsedBudget > 0
+                ? parsedBudget
+                : 60000;
 
         // Resume from the last persisted cursor so a previously truncated run continues
         // where it left off instead of restarting from the top.
@@ -82,7 +86,7 @@ async function handleHealthCheck(req: NextRequest) {
             error: error?.message || String(error),
         });
         return NextResponse.json(
-            { error: error.message || 'Health check failed' },
+            { error: error?.message || 'Health check failed' },
             { status: 500 }
         );
     }

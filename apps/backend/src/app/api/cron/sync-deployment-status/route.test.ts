@@ -109,4 +109,58 @@ describe('GET /api/cron/sync-deployment-status', () => {
         const response = await GET(request);
         expect(response.status).toBe(500);
     });
+
+    it('counts a rejected sync as failed and continues processing remaining deployments', async () => {
+        const staleDeployments = [
+            { vercel_deployment_id: 'v1' },
+            { vercel_deployment_id: 'v2' },
+        ];
+
+        mockSupabase.lt.mockResolvedValue({ data: staleDeployments, error: null });
+
+        const { githubToVercelDeploymentService } = await import('@/services/github-to-vercel-deployment.service');
+        vi.mocked(githubToVercelDeploymentService.syncDeploymentStatus)
+            .mockRejectedValueOnce(new Error('provider timeout'))
+            .mockResolvedValueOnce({ id: 'd2' } as any);
+
+        const request = new NextRequest('http://localhost:4001/api/cron/sync-deployment-status', {
+            method: 'GET',
+            headers: {
+                authorization: `Bearer ${CRON_SECRET}`,
+            },
+        });
+
+        const response = await GET(request);
+        expect(response.status).toBe(200);
+
+        const data = await response.json();
+        expect(data).toEqual({ synced: 1, failed: 1 });
+        expect(githubToVercelDeploymentService.syncDeploymentStatus).toHaveBeenCalledTimes(2);
+    });
+
+    it('treats malformed deployment rows without an id as failed without throwing', async () => {
+        const staleDeployments = [
+            { vercel_deployment_id: null },
+            { vercel_deployment_id: 'v2' },
+        ];
+
+        mockSupabase.lt.mockResolvedValue({ data: staleDeployments, error: null });
+
+        const { githubToVercelDeploymentService } = await import('@/services/github-to-vercel-deployment.service');
+        vi.mocked(githubToVercelDeploymentService.syncDeploymentStatus)
+            .mockResolvedValueOnce({ id: 'd2' } as any);
+
+        const request = new NextRequest('http://localhost:4001/api/cron/sync-deployment-status', {
+            method: 'GET',
+            headers: {
+                authorization: `Bearer ${CRON_SECRET}`,
+            },
+        });
+
+        const response = await GET(request);
+        expect(response.status).toBe(200);
+
+        const data = await response.json();
+        expect(data).toEqual({ synced: 1, failed: 1 });
+    });
 });
