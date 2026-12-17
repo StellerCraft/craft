@@ -5,7 +5,7 @@ import { withRateLimit } from '@/lib/api/with-rate-limit';
 import { AUTH_RATE_LIMIT } from '@/lib/api/rate-limit';
 
 const resetPasswordSchema = z.object({
-    email: z.string().email(),
+    email: z.string().trim().toLowerCase().email(),
 });
 
 /**
@@ -16,7 +16,16 @@ const resetPasswordSchema = z.object({
  */
 export const POST = withRateLimit('auth:reset-password', AUTH_RATE_LIMIT)(
     async (req: NextRequest) => {
-        const body = await req.json();
+        let body: unknown;
+        try {
+            body = await req.json();
+        } catch {
+            return NextResponse.json(
+                { error: 'Invalid input', details: { email: ['Invalid JSON body'] } },
+                { status: 400 }
+            );
+        }
+
         const parsed = resetPasswordSchema.safeParse(body);
 
         if (!parsed.success) {

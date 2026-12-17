@@ -7,6 +7,10 @@
  *   - successful sign-up → 201 with user + session
  *   - invalid input (short password) → 400
  *   - invalid input (malformed email) → 400
+ *   - empty / malformed request bodies → 400
+ *   - rate-limit denial → 429
+ *   - service timeout / transient failure → 5xx without leaking internals
+ *   - retry after transient failure succeeds
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -37,6 +41,14 @@ function makeRequest(body: unknown): NextRequest {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+  });
+}
+
+function makeRawRequest(rawBody: string): NextRequest {
+  return new NextRequest('http://localhost/api/auth/signup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: rawBody,
   });
 }
 
@@ -129,6 +141,61 @@ describe('POST /api/auth/signup', () => {
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error).toMatch(/invalid input/i);
+  });
+
+  it('returns 400 for an empty request body', async () => {
+    const { POST } = await import('./route');
+    const res = await POST(makeRequest({}));
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toMatch(/invalid input/i);
+  });
+
+  it('returns 400 for malformed JSON payload', async () => {
+    const { POST } = await import('./route');
+    const res = await POST(makeRawRequest('{not valid json'));
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toBeDefined();
+  });
+
+  it('returns 429 when rate limit denies the request', async () => {
+    mockCheckRateLimit.mockReturnValue({
+      allowed: false,
+      remaining: 0,
+      resetAt: Date.now() + 900000,
+    });
+    const { POST } = await import('./route');
+    const res = await POST(makeRequest({ email: 'new@example.com', password: 'password123' }));
+    expect(res.status).toBe(429);
+    expect(mockSignUp).not.toHaveBeenCalled();
+  });
+
+  it('returns 5xx without leaking internals when signUp times out', async () => {
+    mockSignUp.mockRejectedValue(new Error('ETIMEDOUT: upstream provider timeout'));
+    const { POST } = await import('./route');
+    const res = await POST(makeRequest({ email: 'new@example.com', password: 'password123' }));
+    expect(res.status).toBeGreaterThanOrEqual(500);
+    const body = await res.json();
+    expect(body.error).toBeDefined();
+    expect(JSON.stringify(body)).not.toMatch(/ETIMEDOUT|upstream provider/i);
+  });
+
+  it('succeeds on retry after a transient signUp failure', async () => {
+    mockSignUp.mockRejectedValueOnce(new Error('transient failure'));
+    mockSignUp.mockResolvedValueOnce({
+      error: null,
+      user: { id: 'user-retry', email: 'retry@example.com' },
+      session: { id: 'session-retry', userId: 'user-retry' },
+    });
+    const { POST } = await import('./route');
+    const first = await POST(makeRequest({ email: 'retry@example.com', password: 'password123' }));
+    expect(first.status).toBeGreaterThanOrEqual(500);
+
+    const second = await POST(makeRequest({ email: 'retry@example.com', password: 'password123' }));
+    expect(second.status).toBe(201);
+    const body = await second.json();
+    expect(body.user).toEqual({ id: 'user-retry', email: 'retry@example.com' });
   });
 
   it('distinguishes 409 (duplicate) from 400 (validation error)', async () => {

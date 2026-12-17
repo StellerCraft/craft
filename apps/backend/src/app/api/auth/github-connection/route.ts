@@ -15,8 +15,18 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { withAuth } from '@/lib/api/with-auth';
 
+const GITHUB_USERNAME_PATTERN = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
+
 const schema = z.discriminatedUnion('connected', [
-    z.object({ connected: z.literal(true), username: z.string().min(1).max(39) }),
+    z.object({
+        connected: z.literal(true),
+        username: z
+            .string()
+            .trim()
+            .min(1)
+            .max(39)
+            .regex(GITHUB_USERNAME_PATTERN, 'Invalid GitHub username'),
+    }),
     z.object({ connected: z.literal(false) }),
 ]);
 
@@ -26,6 +36,10 @@ export const PATCH = withAuth(async (req: NextRequest, { user, supabase }) => {
         body = await req.json();
     } catch {
         return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
+    }
+
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
     }
 
     const parsed = schema.safeParse(body);
