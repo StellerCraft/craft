@@ -10,6 +10,12 @@ const profileUpdateSchema = z.object({
     email: z.string().trim().toLowerCase().email().max(254).optional(),
 }).strict();
 
+const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' } as const;
+
+function jsonNoStore(body: unknown, init?: { status?: number }) {
+    return NextResponse.json(body, { ...init, headers: NO_STORE_HEADERS });
+}
+
 export const GET = withAuth(async (req: NextRequest, { user, log }) => {
     const ipAddress = resolveIpAddress(req);
 
@@ -28,12 +34,12 @@ export const GET = withAuth(async (req: NextRequest, { user, log }) => {
     try {
         const profile = await authService.getCurrentUser();
         if (!profile) {
-            return NextResponse.json({ error: 'Profile not found' }, { status: 404 });
+            return jsonNoStore({ error: 'Profile not found' }, { status: 404 });
         }
-        return NextResponse.json(profile);
+        return jsonNoStore(profile);
     } catch (error: any) {
         log.error('Error reading profile', error);
-        return NextResponse.json(
+        return jsonNoStore(
             { error: 'Failed to read profile' },
             { status: 500 }
         );
@@ -47,17 +53,17 @@ export const PATCH = withAuth(async (req: NextRequest, { user, log }) => {
     try {
         body = await req.json();
     } catch {
-        return NextResponse.json({ error: 'Malformed JSON body' }, { status: 400 });
+        return jsonNoStore({ error: 'Malformed JSON body' }, { status: 400 });
     }
 
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-        return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+        return jsonNoStore({ error: 'Invalid input' }, { status: 400 });
     }
 
     const parsed = profileUpdateSchema.safeParse(body);
 
     if (!parsed.success) {
-        return NextResponse.json(
+        return jsonNoStore(
             { error: 'Invalid input', details: parsed.error.flatten().fieldErrors },
             { status: 400 }
         );
@@ -68,7 +74,7 @@ export const PATCH = withAuth(async (req: NextRequest, { user, log }) => {
     );
 
     if (definedEntries.length === 0) {
-        return NextResponse.json({ error: 'No fields to update' }, { status: 400 });
+        return jsonNoStore({ error: 'No fields to update' }, { status: 400 });
     }
 
     const updateData = Object.fromEntries(definedEntries) as z.infer<typeof profileUpdateSchema>;
@@ -92,10 +98,10 @@ export const PATCH = withAuth(async (req: NextRequest, { user, log }) => {
 
     try {
         const updated = await authService.updateProfile(user.id, updateData);
-        return NextResponse.json(updated);
+        return jsonNoStore(updated);
     } catch (error: any) {
         log.error('Error updating profile', error);
-        return NextResponse.json(
+        return jsonNoStore(
             { error: 'Failed to update profile' },
             { status: 500 }
         );

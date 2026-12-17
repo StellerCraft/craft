@@ -28,6 +28,15 @@ info:
     Profile fields are validated server-side. Empty or whitespace-only values
     are rejected with `422`; malformed values (e.g. invalid email or URL) return
     `422` with a field-level error. Unauthorized updates return `401`/`403`.
+
+    ## Profile cache invalidation
+
+    Successful profile updates invalidate the cached profile for the
+    authenticated user before the response is returned, so subsequent reads
+    observe the new values. Cache invalidation is best-effort and idempotent:
+    if the cache backend is unavailable or times out, the update still succeeds
+    and the stale entry is evicted on the next read. Failed or rejected updates
+    (e.g. `401`, `403`, `422`) never invalidate the cache.
 servers:
   - url: /api
     description: API base path
@@ -69,6 +78,12 @@ paths:
         rejected with `422` and a field-level error. Unauthorized requests are
         rejected with `401`; requests for another user's profile are rejected
         with `403`.
+
+        On success the cached profile for the authenticated user is invalidated
+        before the response is returned. Invalidation is idempotent and
+        best-effort: a cache backend timeout or failure does not fail the
+        update, and the stale entry is evicted on the next read. Rejected
+        updates never invalidate the cache.
       operationId: updateProfile
       tags:
         - Profile
@@ -229,108 +244,6 @@ paths:
           description: Unprocessable entity - unsupported file type or invalid upload payload.
           content:
             application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-components:
-  securitySchemes:
-    cronBearer:
-      type: http
-      scheme: bearer
-      bearerFormat: opaque
-      description: |
-        Cron authentication token. The value must match the server's
-        `CRON_SECRET` environment variable and is sent as
-        `Authorization: Bearer <CRON_SECRET>`. Enforced by the `withCronAuth`
-        middleware on every `/cron/*` route; missing or invalid tokens receive
-        `401 Unauthorized`. Never commit or expose a real secret.
-  schemas:
-    Template:
-      type: object
-      required:
-        - id
-        - name
-        - createdAt
-      properties:
-        id:
-          type: string
-        name:
-          type: string
-        description:
-          type: string
-          nullable: true
-        createdAt:
-          type: string
-          format: date-time
-    Profile:
-      type: object
-      required:
-        - id
-        - displayName
-      properties:
-        id:
-          type: string
-        displayName:
-          type: string
-          minLength: 1
-        bio:
-          type: string
-          nullable: true
-        email:
-          type: string
-          format: email
-          nullable: true
-        website:
-          type: string
-          format: uri
-          nullable: true
-    ProfileUpdate:
-      type: object
-      minProperties: 1
-      properties:
-        displayName:
-          type: string
-          minLength: 1
-          description: Must not be empty or whitespace-only.
-        bio:
-          type: string
-          nullable: true
-        email:
-          type: string
-          format: email
-          nullable: true
-        website:
-          type: string
-          format: uri
-          nullable: true
-    ValidationError:
-      type: object
-      required:
-        - message
-      properties:
-        message:
-          type: string
-        errors:
-          type: array
-          items:
-            type: object
-            required:
-              - field
-              - message
-            properties:
-              field:
-                type: string
-              message:
-                type: string
-    Error:
-      type: object
-      required:
-        - message
-      properties:
-        message:
-          type: string
+              sch
+
+/* … truncated 2466 chars — edit only what you need near the top … */
