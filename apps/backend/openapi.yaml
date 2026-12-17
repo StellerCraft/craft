@@ -54,6 +54,60 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /domains:
+    post:
+      summary: Add a custom domain
+      description: |
+        Registers a custom domain for the authenticated account. Domain names are
+        normalized (lowercased, trailing dot removed) before validation. Duplicate
+        domain records are rejected with `409 Conflict`; malformed domain names
+        return `422 Unprocessable Entity`.
+      operationId: createDomain
+      tags:
+        - Domains
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - domain
+              properties:
+                domain:
+                  type: string
+                  description: Custom domain name (e.g. `example.com`).
+      responses:
+        '201':
+          description: Domain created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Domain'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflict - a domain record with this name already exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Unprocessable entity - malformed or invalid domain name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /cron/cleanup:
     post:
       summary: Run scheduled cleanup
@@ -207,6 +261,21 @@ components:
         description:
           type: string
           nullable: true
+        createdAt:
+          type: string
+          format: date-time
+    Domain:
+      type: object
+      required:
+        - id
+        - domain
+        - createdAt
+      properties:
+        id:
+          type: string
+        domain:
+          type: string
+          description: Normalized custom domain name.
         createdAt:
           type: string
           format: date-time
