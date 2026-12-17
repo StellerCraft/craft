@@ -16,7 +16,7 @@ describe('GET /api/admin/webhooks/dlq', () => {
   const samples = [
     { source: 'STRIPE', status: 'FAILED', payload: { event: 'invoice.failed' } },
     { source: 'STRIPE', status: 'PENDING', payload: { event: 'invoice.created' } },
-    { source: 'GITH', status: 'FAILED', payload: { event: 'push' } },
+    { source: 'GITH\u0005', status: 'FAILED', payload: { event: 'push' } },
     { source: 'GITHUB', status: 'PENDING', payload: { event: 'pull_request' } },
     { source: 'STRIPE', status: 'FAILED', payload: { event: 'charge.refunded' } },
   ];
@@ -49,7 +49,7 @@ describe('GET /api/admin/webhooks/dlq', () => {
 
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body.items.length).toBeAter(0);
+    expect(body.items.length).toBeGreaterThan(0);
     for (const item of body.items) {
       expect(item.source).toBe('STRIPE');
     }
@@ -62,7 +62,7 @@ describe('GET /api/admin/webhooks/dlq', () => {
 
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body.items.length).toBeAter(0);
+    expect(body.items.length).toBeGreaterThan(0);
     for (const item of body.items) {
       expect(item.status).toBe('FAILED');
     }
