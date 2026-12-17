@@ -16,6 +16,54 @@ import { logger } from '@/lib/api/logger';
 // Override with HEALTH_CHECK_BUDGET_MS (used by tests and by platform-specific configs).
 const HEALTH_CHECK_PAGE_SIZE = 50;
 const JOB_NAME = 'cron/health-check';
+const DEFAULT_BUDGET_MS = 60000;
+const DEFAULT_PROVIDER_TIMEOUT_MS = 10000;
+
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+    if (!value) return fallback;
+    const parsed = parseInt(value, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function isTimeoutError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const e = error as { name?: string; code?: string; message?: string };
+    if (e.name === 'TimeoutError' || e.name === 'AbortError') return true;
+    if (e.code === 'ETIMEDOUT' || e.code === 'ECONNABORTED') return true;
+    return typeof e.message === 'string' && /timeout|timed out/i.test(e.message);
+}
+
+function isMissingProjectError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const e = error as { code?: string; status?: number; message?: string };
+    if (e.code === 'PROJECT_NOT_FOUND' || e.code === 'MISSING_PROJECT') return true;
+    if (e.status === 404) return true;
+    return (
+        typeof e.message === 'string' &&
+        /project.*(not found|missing)|missing project/i.test(e.message)
+    );
+}
+
+async function withProviderTimeout<T>(
+    operation: () => Promise<T>,
+    timeoutMs: number
+): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            operation(),
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    const err = new Error('Provider request timed out');
+                    err.name = 'TimeoutError';
+                    reject(err);
+                }, timeoutMs);
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
 
 async function handleHealthCheck(req: NextRequest) {
     try {
@@ -23,9 +71,13 @@ async function handleHealthCheck(req: NextRequest) {
             job: JOB_NAME,
         });
         const startedAt = Date.now();
-        const HEALTH_CHECK_BUDGET_MS = parseInt(
-            process.env.HEALTH_CHECK_BUDGET_MS || '60000',
-            10
+        const HEALTH_CHECK_BUDGET_MS = parsePositiveInt(
+            process.env.HEALTH_CHECK_BUDGET_MS,
+            DEFAULT_BUDGET_MS
+        );
+        const PROVIDER_TIMEOUT_MS = parsePositiveInt(
+            process.env.HEALTH_CHECK_PROVIDER_TIMEOUT_MS,
+            DEFAULT_PROVIDER_TIMEOUT_MS
         );
 
         // Resume from the last persisted cursor so a previously truncated run continues
@@ -36,12 +88,17 @@ async function handleHealthCheck(req: NextRequest) {
             isHealthy: boolean;
             responseTime: number;
         }> = [];
+        let timedOut = false;
 
         do {
-            const page = await healthMonitorService.checkAllDeploymentsPaged({
-                cursor,
-                limit: HEALTH_CHECK_PAGE_SIZE,
-            });
+            const page = await withProviderTimeout(
+                () =>
+                    healthMonitorService.checkAllDeploymentsPaged({
+                        cursor,
+                        limit: HEALTH_CHECK_PAGE_SIZE,
+                    }),
+                PROVIDER_TIMEOUT_MS
+            );
             allResults = allResults.concat(page.results);
             // Persist progress *before* checking the budget, so a run that is killed
             // mid-page by the platform will resume from the last fully completed page.
@@ -77,6 +134,28 @@ async function handleHealthCheck(req: NextRequest) {
             vercelCircuitState: new VercelService().breaker.currentState,
         });
     } catch (error: any) {
+        if (isMissingProjectError(error)) {
+            logger.warn('Health check skipped: deployment project is missing', {
+                job: JOB_NAME,
+            });
+            return NextResponse.json(
+                {
+                    success: false,
+                    error: 'Deployment project not found',
+                    retryable: false,
+                },
+                { status: 404 }
+            );
+        }
+        if (isTimeoutError(error)) {
+            logger.warn('Health check provider timed out; will retry on next invocation', {
+                job: JOB_NAME,
+            });
+            return NextResponse.json(
+                { error: 'Health check provider timed out', retryable: true },
+                { status: 504 }
+            );
+        }
         logger.error('Error running health check cron', {
             job: JOB_NAME,
             error: error?.message || String(error),

@@ -9,6 +9,8 @@ const currentEncryptionKeyName = KEY_VERSION === 1
   ? 'FIELD_ENCRYPTION_KEY'
   : `FIELD_ENCRYPTION_KEY_${KEY_VERSION}`;
 
+const HEX_KEY_PATTERN = /^[0-9a-fA-F]{64}$/;
+
 async function handleRotateEncryptionKeys(req: NextRequest) {
   const correlationId = resolveCorrelationId(req);
   const log = createLogger({ correlationId, service: 'key-rotation-cron' });
@@ -32,7 +34,7 @@ async function handleRotateEncryptionKeys(req: NextRequest) {
     );
   }
 
-  if (!currentEncryptionKey || currentEncryptionKey.length !== 64) {
+  if (!currentEncryptionKey || !HEX_KEY_PATTERN.test(currentEncryptionKey)) {
     log.error('Invalid or missing encryption key', undefined, {
       keyName: currentEncryptionKeyName,
       keyLength: currentEncryptionKey?.length,
@@ -62,12 +64,24 @@ async function handleRotateEncryptionKeys(req: NextRequest) {
     res.headers.set(CORRELATION_ID_HEADER, correlationId);
     return res;
   } catch (error: any) {
+    const isTimeout =
+      error?.code === 'ETIMEDOUT' ||
+      error?.code === 'ECONNABORTED' ||
+      error?.name === 'TimeoutError' ||
+      /timeout|timed out/i.test(error?.message ?? '');
+
     log.error('Error running rotate-encryption-keys cron', error, {
       keyName: currentEncryptionKeyName,
+      isTimeout,
     });
+
     const res = NextResponse.json(
-      { error: error.message || 'Rotation failed' },
-      { status: 500 },
+      {
+        error: isTimeout
+          ? 'Encryption key rotation timed out. It is safe to retry.'
+          : 'Encryption key rotation failed. It is safe to retry.',
+      },
+      { status: isTimeout ? 504 : 500 },
     );
     res.headers.set(CORRELATION_ID_HEADER, correlationId);
     return res;

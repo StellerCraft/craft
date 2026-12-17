@@ -126,6 +126,66 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /cron/encryption-key-rotation:
+    post:
+      summary: Rotate encryption keys
+      description: |
+        Cron-only endpoint that rotates encryption keys. Requires a Bearer token
+        in the `Authorization` header whose value matches the server's
+        `CRON_SECRET` environment variable. Authentication is enforced by
+        `withCronAuth`; requests with a missing or invalid token are rejected
+        with `401`.
+
+        Rotation is idempotent and safe to retry. When no rotation is due, the
+        endpoint returns `200` with `rotated: false`. Malformed rotation input
+        returns `400`; a rotation that exceeds the configured timeout returns
+        `504` and may be retried.
+      operationId: cronEncryptionKeyRotation
+      tags:
+        - Cron
+      security:
+        - cronBearer: []
+      responses:
+        '200':
+          description: Rotation completed or no rotation was due
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - rotated
+                properties:
+                  rotated:
+                    type: boolean
+                    description: Whether a key rotation was performed.
+        '400':
+          description: Malformed rotation request or invalid rotation parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: |
+            Unauthorized - the `Authorization` header is missing, malformed, or
+            does not match `CRON_SECRET`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: 'Unauthorized: invalid or missing cron signature'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: Rotation timed out; the operation is safe to retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /branding/upload:
     post:
       summary: Upload a branding asset
@@ -169,7 +229,70 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: Unprocessable entity - unsupported file type or invalid upload payload.
+          description: Unprocessable entity - unsupported file type or invalid payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /admin/analytics/metadata:
+    get:
+      summary: Get admin analytics metadata
+      description: |
+        Returns analytics metadata for the admin dashboard. Requires an
+        authenticated admin session; requests without admin authorization are
+        rejected with `401` or `403`. Malformed query parameters return `400`.
+        If the metadata provider times out, the endpoint returns `504` and the
+        request may be retried. Internal provider payloads and PII are never
+        included in responses or logs.
+      operationId: getAdminAnalyticsMetadata
+      tags:
+        - Admin
+      security:
+        - adminSession: []
+      parameters:
+        - name: range
+          in: query
+          required: false
+          description: Optional analytics time range (e.g. `7d`, `30d`, `90d`).
+          schema:
+            type: string
+            enum:
+              - 7d
+              - 30d
+              - 90d
+      responses:
+        '200':
+          description: Analytics metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - range
+                  - metrics
+                properties:
+                  range:
+                    type: string
+                    description: Resolved analytics range.
+                  metrics:
+                    type: array
+                    items:
+                      type: string
+                    description: Available metric identifiers.
+        '400':
+          description: Malformed analytics metadata request or invalid parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized - missing or invalid admin session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden - authenticated user lacks admin access.
           content:
             application/json:
               schema:
@@ -180,40 +303,35 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '504':
+          description: Analytics metadata provider timed out; the request is safe to retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 components:
   securitySchemes:
     cronBearer:
       type: http
       scheme: bearer
-      bearerFormat: opaque
-      description: |
-        Cron authentication token. The value must match the server's
-        `CRON_SECRET` environment variable and is sent as
-        `Authorization: Bearer <CRON_SECRET>`. Enforced by the `withCronAuth`
-        middleware on every `/cron/*` route; missing or invalid tokens receive
-        `401 Unauthorized`. Never commit or expose a real secret.
+      description: Bearer token matching the server's `CRON_SECRET` environment variable.
+    adminSession:
+      type: apiKey
+      in: cookie
+      name: session
+      description: Authenticated admin session cookie.
   schemas:
-    Template:
+    Error:
       type: object
       required:
-        - id
-        - name
-        - createdAt
+        - error
+      properties:
+        error:
+          type: string
+    Template:
+      type: object
       properties:
         id:
           type: string
         name:
-          type: string
-        description:
-          type: string
-          nullable: true
-        createdAt:
-          type: string
-          format: date-time
-    Error:
-      type: object
-      required:
-        - message
-      properties:
-        message:
           type: string
