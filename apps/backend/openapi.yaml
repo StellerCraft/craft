@@ -188,6 +188,64 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /cron/purge-expired-tokens:
+    post:
+      summary: Purge tombstoned deployments and expired tokens
+      description: |
+        Cron-only endpoint. Requires a Bearer token in the `Authorization`
+        header whose value matches the server's `CRON_SECRET` environment
+        variable. Authentication is enforced by `withCronAuth`; requests with a
+        missing or invalid token are rejected with `401`.
+
+        Tombstoned deployment purge edge cases:
+        - Purges tombstoned deployments and expired tokens in bounded batches
+          and is safe to retry; a repeated invocation after a partial failure
+          continues from the remaining records without error.
+        - When no tombstoned deployments or expired tokens exist, the purge is
+          a no-op and returns `200` with `purged: 0`.
+        - Malformed or missing `Authorization` headers are rejected with `401`
+          and never leak the expected secret or token values in the response.
+        - If the purge exceeds its execution timeout, the endpoint returns
+          `504` and the operation may be retried safely.
+      operationId: cronPurgeExpiredTokens
+      tags:
+        - Cron
+      security:
+        - cronBearer: []
+      responses:
+        '200':
+          description: |
+            Purge completed successfully. Includes the number of tombstoned
+            deployments and expired tokens purged (`purged`), which is `0` when
+            none were eligible.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: |
+            Unauthorized - the `Authorization` header is missing, malformed, or
+            does not match `CRON_SECRET`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: 'Unauthorized: invalid or missing cron signature'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: |
+            Gateway timeout - the purge exceeded its execution timeout. The
+            operation is idempotent and may be retried safely.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /cron/notifications:
     post:
       summary: Dispatch scheduled notifications
@@ -217,37 +275,6 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
               example:
-                error: 'Unauthorized: invalid or missing cron signature'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /branding/upload:
-    post:
-      summary: Upload a branding asset
-      description: |
-        Uploads a branding asset (logo, favicon, etc.). The request body is
-        limited to 2 MB (`MAX_BRANDING_UPLOAD_BYTES`), enforced server-side.
-        Accepted file types: `image/png`, `image/jpeg`, `image/svg+xml`, `image/webp`.
-      operationId: uploadBrandingAsset
-      tags:
-        - Branding
-      requestBody:
-        required: true
-        content:
-          multipart/form-data:
-            schema:
-              type: object
-              required:
-                - file
-              properties:
-                file:
-                  type: string
-                  format: binary
-                  description: Branding asset, max 2 MB. Accepted types - image/png, image/jpeg, image/svg+xml, image/webp.
-      responses:
-        '2
+                error: 'Unauthorized: inval
 
-/* … truncated 2489 chars — edit only what you need near the top … */
+/* … truncated 1131 chars — edit only what you need near the top … */

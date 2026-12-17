@@ -25,6 +25,10 @@ import { withCronAuth } from '@/lib/api/cron-auth';
  *
  * Scheduled daily via vercel.json.  Protected by CRON_SECRET via withCronAuth.
  */
+const PURGE_BATCH_SIZE = 500;
+const MAX_PURGE_BATCHES = 20;
+const PURGE_TIMEOUT_MS = 25_000;
+
 async function handlePurgeTombstonedDeployments(req: NextRequest) {
 
     const correlationId = resolveCorrelationId(req);
@@ -33,25 +37,54 @@ async function handlePurgeTombstonedDeployments(req: NextRequest) {
 
     const dryRun = req.nextUrl.searchParams.get('dryRun') === 'true';
 
-    const retentionDays = readRetentionDays('tombstonedDeploymentPurge');
-    validateRetentionWindows(getRetentionPolicyWindows());
+    let retentionDays: number;
+    try {
+        retentionDays = readRetentionDays('tombstonedDeploymentPurge');
+        validateRetentionWindows(getRetentionPolicyWindows());
+    } catch (err: unknown) {
+        log.error('Invalid retention policy configuration', err);
+        return NextResponse.json(
+            { error: 'Invalid retention policy configuration' },
+            { status: 500, headers },
+        );
+    }
 
     let purged = 0;
+    let timedOut = false;
     if (retentionDays > 0) {
         const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
         const supabase = createClient();
+        const deadline = Date.now() + PURGE_TIMEOUT_MS;
 
-        const { error, count } = await supabase
-            .from('deployments')
-            .delete({ count: 'exact' })
-            .not('deleted_at', 'is', null)
-            .lt('deleted_at', cutoff);
+        for (let batch = 0; batch < MAX_PURGE_BATCHES; batch++) {
+            if (Date.now() >= deadline) {
+                timedOut = true;
+                break;
+            }
 
-        if (error) {
-            log.error('Tombstone purge failed', error);
-            return NextResponse.json({ error: error.message }, { status: 500, headers });
+            const { error, count } = await supabase
+                .from('deployments')
+                .delete({ count: 'exact' })
+                .not('deleted_at', 'is', null)
+                .lt('deleted_at', cutoff)
+                .limit(PURGE_BATCH_SIZE);
+
+            if (error) {
+                log.error('Tombstone purge failed', error);
+                return NextResponse.json(
+                    { error: 'Tombstone purge failed', purged, timedOut },
+                    { status: 500, headers },
+                );
+            }
+
+            const deleted = count ?? 0;
+            purged += deleted;
+
+            // Fewer rows than the batch size means the backlog is drained.
+            if (deleted < PURGE_BATCH_SIZE) {
+                break;
+            }
         }
-        purged = count ?? 0;
     }
 
     // Remove orphaned storage artifacts (24h retention, 100/run batch limit).
@@ -70,6 +103,7 @@ async function handlePurgeTombstonedDeployments(req: NextRequest) {
             orphanedArtifactsPurged,
             dryRun,
             retentionDisabled: retentionDays === 0,
+            timedOut,
         },
         { headers },
     );
