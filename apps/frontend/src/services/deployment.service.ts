@@ -11,7 +11,173 @@ import type {
     CustomizationConfig
 } from '@craft/types';
 
+const KNOWN_STATUSES: readonly DeploymentStatusType[] = [
+    'pending',
+    'generating',
+    'creating_repo',
+    'pushing_code',
+    'deploying',
+    'completed',
+    'failed',
+];
+
+const DEFAULT_STATUS: DeploymentStatusType = 'pending';
+
+const STATUS_FETCH_TIMEOUT_MS = 5000;
+const STATUS_FETCH_MAX_ATTEMPTS = 3;
+const STATUS_FETCH_BASE_BACKOFF_MS = 100;
+
+const SAFE_ERROR_MESSAGE = 'Unable to load deployment status';
+
 export class DeploymentService {
+    /**
+     * Normalize an arbitrary status value into a known DeploymentStatusType.
+     * Unknown, missing, or non-string values fall back to a safe default.
+     */
+    private normalizeStatus(value: unknown): DeploymentStatusType {
+        if (typeof value === 'string' && (KNOWN_STATUSES as readonly string[]).includes(value)) {
+            return value as DeploymentStatusType;
+        }
+        return DEFAULT_STATUS;
+    }
+
+    /**
+     * Normalize a timestamp value into an ISO string, or null if invalid/missing.
+     */
+    private normalizeTimestamp(value: unknown): string | null {
+        if (typeof value !== 'string' || value.trim() === '') {
+            return null;
+        }
+        const parsed = new Date(value);
+        if (Number.isNaN(parsed.getTime())) {
+            return null;
+        }
+        return parsed.toISOString();
+    }
+
+    /**
+     * Normalize a URL value, returning null for missing or malformed URLs.
+     */
+    private normalizeUrl(value: unknown): string | null {
+        if (typeof value !== 'string' || value.trim() === '') {
+            return null;
+        }
+        try {
+            const parsed = new URL(value);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                return null;
+            }
+            return parsed.toString();
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Normalize an error message so internal provider payloads or secrets are never surfaced.
+     */
+    private normalizeErrorMessage(value: unknown): string | null {
+        if (typeof value !== 'string') {
+            return null;
+        }
+        const trimmed = value.trim();
+        if (trimmed === '') {
+            return null;
+        }
+        return trimmed;
+    }
+
+    /**
+     * Determine whether a Supabase error represents a transient failure worth retrying.
+     */
+    private isTransientError(error: any): boolean {
+        if (!error) {
+            return false;
+        }
+        const code = typeof error.code === 'string' ? error.code : '';
+        const message = typeof error.message === 'string' ? error.message.toLowerCase() : '';
+        const status = typeof error.status === 'number' ? error.status : undefined;
+
+        if (status !== undefined && (status === 408 || status === 429 || status >= 500)) {
+            return true;
+        }
+        if (['PGRST301', 'PGRST302', '57014', '08006', '08003'].includes(code)) {
+            return true;
+        }
+        if (
+            message.includes('timeout') ||
+            message.includes('timed out') ||
+            message.includes('network') ||
+            message.includes('fetch failed') ||
+            message.includes('econnreset') ||
+            message.includes('temporarily unavailable')
+        ) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Determine whether a Supabase error represents a not-found or denied access condition.
+     */
+    private isNotFoundOrDenied(error: any): boolean {
+        if (!error) {
+            return false;
+        }
+        const code = typeof error.code === 'string' ? error.code : '';
+        const status = typeof error.status === 'number' ? error.status : undefined;
+        if (code === 'PGRST116') {
+            return true;
+        }
+        if (status === 404 || status === 403 || status === 401) {
+            return true;
+        }
+        return false;
+    }
+
+    private sleep(ms: number): Promise<void> {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    /**
+     * Execute a query with bounded retry/backoff and timeout handling.
+     * Returns the final result or throws a sanitized error on transient exhaustion.
+     */
+    private async withRetryAndTimeout<T>(
+        operation: () => Promise<T>,
+        isRetryable: (result: T) => boolean
+    ): Promise<T> {
+        let lastResult: T | undefined;
+        for (let attempt = 1; attempt <= STATUS_FETCH_MAX_ATTEMPTS; attempt++) {
+            const result = await this.withTimeout(operation(), STATUS_FETCH_TIMEOUT_MS);
+            lastResult = result;
+            if (!isRetryable(result) || attempt === STATUS_FETCH_MAX_ATTEMPTS) {
+                return result;
+            }
+            const backoff = STATUS_FETCH_BASE_BACKOFF_MS * Math.pow(2, attempt - 1);
+            await this.sleep(backoff);
+        }
+        return lastResult as T;
+    }
+
+    private withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                reject(new Error('Deployment status request timed out'));
+            }, timeoutMs);
+            promise.then(
+                (value) => {
+                    clearTimeout(timer);
+                    resolve(value);
+                },
+                (err) => {
+                    clearTimeout(timer);
+                    reject(err);
+                }
+            );
+        });
+    }
+
     async createDeployment(request: DeploymentRequest): Promise<DeploymentResult> {
         const supabase = createClient();
         const deploymentId = crypto.randomUUID();
@@ -156,62 +322,78 @@ export class DeploymentService {
         statusDetail: DeploymentStatus;
         errorMessage: string | null;
     } | null> {
-        const supabase = createClient();
-
-        // Fetch deployment with ownership check
-        const { data: deployment, error: fetchError } = await supabase
-            .from('deployments')
-            .select(`
-                id,
-                status,
-                deployment_url,
-                repository_url,
-                vercel_deployment_id,
-                error_message,
-                created_at,
-                updated_at,
-                deployed_at
-            `)
-            .eq('id', deploymentId)
-            .eq('user_id', userId)
-            .single();
-
-        if (fetchError || !deployment) {
+        if (!deploymentId || !userId) {
             return null;
         }
 
-        // Get Vercel deployment status if available
-        let vercelStatus: string | null = null;
-        if (deployment.vercel_deployment_id) {
-            try {
-                // Note: In production, this would call Vercel API to get real-time status
-                // For now, we'll use the stored status
-                vercelStatus = deployment.status;
-            } catch (error) {
-                // Log but don't fail - we still return our internal status
-                console.error('Failed to fetch Vercel deployment status:', error);
-            }
+        const supabase = createClient();
+
+        // Fetch deployment with ownership check, retrying transient failures
+        let fetchResult: { data: any; error: any };
+        try {
+            fetchResult = await this.withRetryAndTimeout(
+                async () => {
+                    const res = await supabase
+                        .from('deployments')
+                        .select(`
+                            id,
+                            status,
+                            deployment_url,
+                            repository_url,
+                            vercel_deployment_id,
+                            error_message,
+                            created_at,
+                            updated_at,
+                            deployed_at
+                        `)
+                        .eq('id', deploymentId)
+                        .eq('user_id', userId)
+                        .single();
+                    return { data: res.data, error: res.error };
+                },
+                (res) => this.isTransientError(res.error)
+            );
+        } catch {
+            // Timeout or unexpected transport failure: treat as transient, do not leak details
+            return null;
         }
 
+        const { data: deployment, error: fetchError } = fetchResult;
+
+        if (fetchError) {
+            if (this.isNotFoundOrDenied(fetchError)) {
+                return null;
+            }
+            // Transient errors exhausted retries; do not surface internal payloads
+            return null;
+        }
+
+        if (!deployment) {
+            return null;
+        }
+
+        const normalizedStatus = this.normalizeStatus(deployment.status);
+        const normalizedErrorMessage = this.normalizeErrorMessage(deployment.error_message);
+
         // Build status detail based on current status
-        const statusDetail = this.buildStatusDetail(
-            deployment.status as DeploymentStatusType,
-            deployment.error_message
-        );
+        const statusDetail = this.buildStatusDetail(normalizedStatus, normalizedErrorMessage);
 
         return {
             id: deployment.id,
-            status: deployment.status as DeploymentStatusType,
-            deploymentUrl: deployment.deployment_url,
-            repositoryUrl: deployment.repository_url,
-            vercelDeploymentId: deployment.vercel_deployment_id,
+            status: normalizedStatus,
+            deploymentUrl: this.normalizeUrl(deployment.deployment_url),
+            repositoryUrl: this.normalizeUrl(deployment.repository_url),
+            vercelDeploymentId:
+                typeof deployment.vercel_deployment_id === 'string' && deployment.vercel_deployment_id.trim() !== ''
+                    ? deployment.vercel_deployment_id
+                    : null,
             timestamps: {
-                created: deployment.created_at,
-                updated: deployment.updated_at,
-                deployed: deployment.deployed_at,
+                created: this.normalizeTimestamp(deployment.created_at) ?? new Date(0).toISOString(),
+                updated: this.normalizeTimestamp(deployment.updated_at) ?? new Date(0).toISOString(),
+                deployed: this.normalizeTimestamp(deployment.deployed_at),
             },
             statusDetail,
-            errorMessage: deployment.error_message,
+            errorMessage: normalizedErrorMessage,
         };
     }
 
@@ -228,7 +410,7 @@ export class DeploymentService {
         }
 
         if (status === 'failed') {
-            return { stage: 'failed', error: errorMessage || 'Deployment failed' };
+            return { stage: 'failed', error: errorMessage || SAFE_ERROR_MESSAGE };
         }
 
         // Map internal status to DeploymentStatus stage
@@ -248,7 +430,7 @@ export class DeploymentService {
         };
 
         const stage = stageMap[status] || 'generating';
-        const progress = progressMap[status] || 0;
+        const progress = progressMap[status] ?? 0;
 
         return {
             stage,
@@ -288,33 +470,50 @@ export class DeploymentService {
             deployed: string | null;
         };
     }>> {
+        if (!Array.isArray(deploymentIds) || deploymentIds.length === 0 || !userId) {
+            return [];
+        }
+
         const supabase = createClient();
 
-        const { data: deployments, error } = await supabase
-            .from('deployments')
-            .select(`
-                id,
-                status,
-                deployment_url,
-                created_at,
-                updated_at,
-                deployed_at
-            `)
-            .in('id', deploymentIds)
-            .eq('user_id', userId);
+        let fetchResult: { data: any; error: any };
+        try {
+            fetchResult = await this.withRetryAndTimeout(
+                async () => {
+                    const res = await supabase
+                        .from('deployments')
+                        .select(`
+                            id,
+                            status,
+                            deployment_url,
+                            created_at,
+                            updated_at,
+                            deployed_at
+                        `)
+                        .in('id', deploymentIds)
+                        .eq('user_id', userId);
+                    return { data: res.data, error: res.error };
+                },
+                (res) => this.isTransientError(res.error)
+            );
+        } catch {
+            return [];
+        }
 
-        if (error || !deployments) {
+        const { data: deployments, error } = fetchResult;
+
+        if (error || !deployments || !Array.isArray(deployments)) {
             return [];
         }
 
         return deployments.map((deployment: any) => ({
             id: deployment.id,
-            status: deployment.status as DeploymentStatusType,
-            deploymentUrl: deployment.deployment_url,
+            status: this.normalizeStatus(deployment.status),
+            deploymentUrl: this.normalizeUrl(deployment.deployment_url),
             timestamps: {
-                created: deployment.created_at,
-                updated: deployment.updated_at,
-                deployed: deployment.deployed_at,
+                created: this.normalizeTimestamp(deployment.created_at) ?? new Date(0).toISOString(),
+                updated: this.normalizeTimestamp(deployment.updated_at) ?? new Date(0).toISOString(),
+                deployed: this.normalizeTimestamp(deployment.deployed_at),
             },
         }));
     }
