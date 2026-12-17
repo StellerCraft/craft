@@ -33,6 +33,17 @@ function isTimeoutError(error: unknown): boolean {
     return typeof e.message === 'string' && /timeout|timed out/i.test(e.message);
 }
 
+function isMissingProjectError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const e = error as { code?: string; status?: number; message?: string };
+    if (e.code === 'PROJECT_NOT_FOUND' || e.code === 'MISSING_PROJECT') return true;
+    if (e.status === 404) return true;
+    return (
+        typeof e.message === 'string' &&
+        /project.*(not found|missing)|missing project/i.test(e.message)
+    );
+}
+
 async function withProviderTimeout<T>(
     operation: () => Promise<T>,
     timeoutMs: number
@@ -123,6 +134,19 @@ async function handleHealthCheck(req: NextRequest) {
             vercelCircuitState: new VercelService().breaker.currentState,
         });
     } catch (error: any) {
+        if (isMissingProjectError(error)) {
+            logger.warn('Health check skipped: deployment project is missing', {
+                job: JOB_NAME,
+            });
+            return NextResponse.json(
+                {
+                    success: false,
+                    error: 'Deployment project not found',
+                    retryable: false,
+                },
+                { status: 404 }
+            );
+        }
         if (isTimeoutError(error)) {
             logger.warn('Health check provider timed out; will retry on next invocation', {
                 job: JOB_NAME,

@@ -43,7 +43,23 @@ async function handleSync(req: NextRequest) {
             return NextResponse.json({ error: 'Failed to fetch stale deployments' }, { status: 500 });
         }
 
-        const staleCount = staleDeployments?.length || 0;
+        // Filter out rows with a missing/blank deployment id so a single malformed
+        // record cannot abort the whole sync cycle.
+        const validDeployments = (staleDeployments || []).filter(
+            (d): d is { vercel_deployment_id: string } =>
+                typeof d?.vercel_deployment_id === 'string' &&
+                d.vercel_deployment_id.trim().length > 0
+        );
+
+        const skippedCount = (staleDeployments?.length || 0) - validDeployments.length;
+        if (skippedCount > 0) {
+            logger.warn('Skipped stale deployments with missing deployment id', {
+                job: JOB_NAME,
+                skipped: skippedCount,
+            });
+        }
+
+        const staleCount = validDeployments.length;
         logger.info('Found stale deployments to sync', {
             job: JOB_NAME,
             count: staleCount,
@@ -53,9 +69,9 @@ async function handleSync(req: NextRequest) {
         let failedCount = 0;
         let rescheduledCount = 0;
 
-        if (staleDeployments && staleDeployments.length > 0) {
-            for (let i = 0; i < staleDeployments.length; i += BATCH_SIZE) {
-                const batch = staleDeployments.slice(i, i + BATCH_SIZE);
+        if (validDeployments.length > 0) {
+            for (let i = 0; i < validDeployments.length; i += BATCH_SIZE) {
+                const batch = validDeployments.slice(i, i + BATCH_SIZE);
 
                 const results = await processBatchWithBackpressure(batch);
                 syncedCount += results.synced;
@@ -69,12 +85,14 @@ async function handleSync(req: NextRequest) {
             synced: syncedCount,
             failed: failedCount,
             rescheduled: rescheduledCount,
+            skipped: skippedCount,
         });
 
         return NextResponse.json({
             synced: syncedCount,
             failed: failedCount,
             rescheduled: rescheduledCount,
+            skipped: skippedCount,
         });
     } catch (error: any) {
         logger.error('Error running cron job', {
@@ -104,8 +122,17 @@ async function processBatchWithBackpressure(
     const promises = deployments.map((d) =>
         semaphore.acquire().then(async (release) => {
             try {
+                const deploymentId = d.vercel_deployment_id?.trim();
+                if (!deploymentId) {
+                    logger.warn('Skipping deployment with missing deployment id', {
+                        job: JOB_NAME,
+                    });
+                    failed++;
+                    return;
+                }
+
                 const result = await githubToVercelDeploymentService.syncDeploymentStatus(
-                    d.vercel_deployment_id
+                    deploymentId
                 );
                 if (result) {
                     synced++;
