@@ -126,6 +126,66 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /cron/encryption-key-rotation:
+    post:
+      summary: Rotate encryption keys
+      description: |
+        Cron-only endpoint that rotates encryption keys. Requires a Bearer token
+        in the `Authorization` header whose value matches the server's
+        `CRON_SECRET` environment variable. Authentication is enforced by
+        `withCronAuth`; requests with a missing or invalid token are rejected
+        with `401`.
+
+        Rotation is idempotent and safe to retry. When no rotation is due, the
+        endpoint returns `200` with `rotated: false`. Malformed rotation input
+        returns `400`; a rotation that exceeds the configured timeout returns
+        `504` and may be retried.
+      operationId: cronEncryptionKeyRotation
+      tags:
+        - Cron
+      security:
+        - cronBearer: []
+      responses:
+        '200':
+          description: Rotation completed or no rotation was due
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - rotated
+                properties:
+                  rotated:
+                    type: boolean
+                    description: Whether a key rotation was performed.
+        '400':
+          description: Malformed rotation request or invalid rotation parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: |
+            Unauthorized - the `Authorization` header is missing, malformed, or
+            does not match `CRON_SECRET`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: 'Unauthorized: invalid or missing cron signature'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: Rotation timed out; the operation is safe to retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /branding/upload:
     post:
       summary: Upload a branding asset
