@@ -12,15 +12,30 @@ import {
 import { withIdempotency } from '@/lib/api/idempotency';
 import { checkDeploymentRateLimit } from '@/lib/api/deployment-rate-limit';
 
+const CURSOR_SEPARATOR = ':';
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function encodeCursor(createdAt: string, id: string): string {
-  return Buffer.from(`${createdAt}:${id}`).toString('base64');
+  return Buffer.from(`${createdAt}${CURSOR_SEPARATOR}${id}`, 'utf-8').toString('base64url');
 }
 
 function decodeCursor(cursor: string): { createdAt: string; id: string } | null {
+  if (typeof cursor !== 'string' || cursor.length === 0 || cursor.length > 512) {
+    return null;
+  }
   try {
-    const decoded = Buffer.from(cursor, 'base64').toString('utf-8');
-    const [createdAt, id] = decoded.split(':');
-    return createdAt && id ? { createdAt, id } : null;
+    const decoded = Buffer.from(cursor, 'base64url').toString('utf-8');
+    const sepIndex = decoded.indexOf(CURSOR_SEPARATOR);
+    if (sepIndex <= 0) return null;
+    const createdAt = decoded.slice(0, sepIndex);
+    const id = decoded.slice(sepIndex + 1);
+    if (!createdAt || !id) return null;
+    if (!ISO_TIMESTAMP_RE.test(createdAt) || Number.isNaN(Date.parse(createdAt))) {
+      return null;
+    }
+    if (!UUID_RE.test(id)) return null;
+    return { createdAt, id };
   } catch {
     return null;
   }
@@ -58,7 +73,7 @@ deploymentRouter.register('GET', {
   supportedVersions: ['v1'],
   handler: async (req: NextRequest, { supabase, user }: any) => {
     const url = new URL(req.url);
-    const cursor = url.searchParams.get('cursor');
+    const cursorParam = url.searchParams.get('cursor');
 
     const limitParam = url.searchParams.get('limit');
     const parsedLimit = parseInt(limitParam ?? '20', 10);
@@ -79,12 +94,36 @@ deploymentRouter.register('GET', {
       );
     }
 
+    let cursor: { createdAt: string; id: string } | null = null;
+    if (cursorParam !== null) {
+      cursor = decodeCursor(cursorParam);
+      if (!cursor) {
+        return NextResponse.json(
+          { error: 'Invalid cursor parameter.' },
+          { status: 400 },
+        );
+      }
+    }
+
+    const ascending = direction === 'prev';
+
     let query = supabase
       .from('deployments')
       .select('id, name, status, template_id, created_at, updated_at, deployed_at, deployment_url')
       .eq('user_id', user.id)
       .is('deleted_at', null)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending })
+      .order('id', { ascending })
+      .limit(limit + 1);
+
+    if (cursor) {
+      const op = ascending ? 'gt' : 'lt';
+      query = query.or(
+        `created_at.${op}.${cursor.createdAt},and(created_at.eq.${cursor.createdAt},id.${op}.${cursor.id})`,
+      );
+    }
+
+    const { data: deployments, error } = await query;
 
     if (error) {
       return NextResponse.json(
@@ -96,15 +135,21 @@ deploymentRouter.register('GET', {
     const items = deployments ?? [];
     const hasMore = items.length > limit;
     const pageItems = hasMore ? items.slice(0, limit) : items;
+    const orderedItems = ascending ? [...pageItems].reverse() : pageItems;
 
-    const nextCursor = pageItems.length > 0
-      ? encodeCursor(pageItems[pageItems.length - 1].created_at, pageItems[pageItems.length - 1].id)
+    const nextCursor = hasMore && orderedItems.length > 0
+      ? encodeCursor(
+          orderedItems[orderedItems.length - 1].created_at,
+          orderedItems[orderedItems.length - 1].id,
+        )
       : null;
 
-    const prevCursor = cursor ?? null;
+    const prevCursor = cursor && orderedItems.length > 0
+      ? encodeCursor(orderedItems[0].created_at, orderedItems[0].id)
+      : null;
 
     return NextResponse.json({
-      deployments: pageItems.map((d: any) => ({
+      deployments: orderedItems.map((d: any) => ({
         id: d.id,
         name: d.name,
         status: d.status,
@@ -115,7 +160,7 @@ deploymentRouter.register('GET', {
         deploymentUrl: d.deployment_url,
       })),
       pagination: {
-        nextCursor: hasMore ? nextCursor : null,
+        nextCursor,
         prevCursor,
         hasMore,
         limit,
@@ -249,68 +294,4 @@ deploymentRouter.register('POST', {
     } catch (err: any) {
       // Treat connectivity errors as transient server errors
       return NextResponse.json(
-        { error: err?.message ?? 'Endpoint validation failed' },
-        { status: 500 },
-      );
-    }
-
-    // Create deployment record
-    const deploymentId = crypto.randomUUID();
-    const name = body.name ?? (template.name as string);
-
-    const { data: inserted, error: insertErr } = await supabase
-      .from('deployments')
-      .insert([
-        {
-          id: deploymentId,
-          user_id: user.id,
-          template_id: body.templateId,
-          name,
-          customization_config: customization as any,
-          status: 'pending',
-        },
-      ])
-      .select()
-      .single();
-
-    if (insertErr || !inserted) {
-      return NextResponse.json(
-        { error: insertErr?.message ?? 'Failed to create deployment' },
-        { status: 500 },
-      );
-    }
-
-    // Mark deployment as generating to indicate the pipeline has started/enqueued.
-    await supabase
-      .from('deployments')
-      .update({ status: 'generating', updated_at: new Date().toISOString() })
-      .eq('id', deploymentId);
-
-    const created = {
-      id: inserted.id,
-      templateId: inserted.template_id,
-      userId: inserted.user_id,
-      name: inserted.name,
-      customizationConfig: inserted.customization_config,
-      status: 'generating',
-      createdAt: inserted.created_at,
-    };
-
-    return NextResponse.json(created, { status: 201 });
-  },
-});
-
-// ── Route Exports ─────────────────────────────────────────────────────────────
-
-export const GET = withAuth(async (req: NextRequest, ctx: any) =>
-  deploymentRouter.handle(req, 'GET', ctx),
-);
-
-export const POST = withAuth(async (req: NextRequest, ctx: any) => {
-  const handler = withIdempotency(ctx.user.id, (r) =>
-    deploymentRouter.handle(r, 'POST', ctx),
-  );
-  return handler(req);
-});
-
-export { deploymentRouter };
+        { error
