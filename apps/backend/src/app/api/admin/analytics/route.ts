@@ -2,6 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withRole } from '@/lib/api/with-role';
 import { createClient } from '@/lib/supabase/server';
 
+const MAX_METRIC_TYPE_LENGTH = 100;
+
+function parseIsoDate(value: string): Date | null {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
 /**
  * GET /api/admin/analytics
  *
@@ -15,8 +22,46 @@ import { createClient } from '@/lib/supabase/server';
 export const GET = withRole('admin', async (req: NextRequest) => {
     const { searchParams } = req.nextUrl;
     const metricType = searchParams.get('metricType') ?? undefined;
-    const startDate = searchParams.get('startDate') ?? undefined;
-    const endDate = searchParams.get('endDate') ?? undefined;
+    const startDateRaw = searchParams.get('startDate') ?? undefined;
+    const endDateRaw = searchParams.get('endDate') ?? undefined;
+
+    if (metricType !== undefined && (metricType.trim() === '' || metricType.length > MAX_METRIC_TYPE_LENGTH)) {
+        return NextResponse.json(
+            { error: 'Invalid metricType parameter' },
+            { status: 400 }
+        );
+    }
+
+    let startDate: Date | undefined;
+    if (startDateRaw !== undefined) {
+        const parsed = parseIsoDate(startDateRaw);
+        if (!parsed) {
+            return NextResponse.json(
+                { error: 'Invalid startDate parameter' },
+                { status: 400 }
+            );
+        }
+        startDate = parsed;
+    }
+
+    let endDate: Date | undefined;
+    if (endDateRaw !== undefined) {
+        const parsed = parseIsoDate(endDateRaw);
+        if (!parsed) {
+            return NextResponse.json(
+                { error: 'Invalid endDate parameter' },
+                { status: 400 }
+            );
+        }
+        endDate = parsed;
+    }
+
+    if (startDate && endDate && startDate.getTime() > endDate.getTime()) {
+        return NextResponse.json(
+            { error: 'startDate must be before or equal to endDate' },
+            { status: 400 }
+        );
+    }
 
     const supabase = createClient();
 
@@ -25,21 +70,25 @@ export const GET = withRole('admin', async (req: NextRequest) => {
         .select('metric_type, metric_value, recorded_at, deployment_id');
 
     if (metricType) query = query.eq('metric_type', metricType);
-    if (startDate) query = query.gte('recorded_at', new Date(startDate).toISOString());
-    if (endDate) query = query.lte('recorded_at', new Date(endDate).toISOString());
+    if (startDate) query = query.gte('recorded_at', startDate.toISOString());
+    if (endDate) query = query.lte('recorded_at', endDate.toISOString());
 
     const { data, error } = await query.order('recorded_at', { ascending: false }).limit(1000);
 
     if (error) {
+        console.error('Failed to fetch admin analytics', { code: error.code });
         return NextResponse.json(
-            { error: 'Failed to fetch analytics', detail: error.message },
+            { error: 'Failed to fetch analytics' },
             { status: 500 }
         );
     }
 
     const totals: Record<string, number> = {};
     for (const row of data ?? []) {
-        totals[row.metric_type] = (totals[row.metric_type] ?? 0) + row.metric_value;
+        const value = typeof row.metric_value === 'number' && Number.isFinite(row.metric_value)
+            ? row.metric_value
+            : 0;
+        totals[row.metric_type] = (totals[row.metric_type] ?? 0) + value;
     }
 
     return NextResponse.json({
