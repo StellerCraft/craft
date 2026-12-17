@@ -48,8 +48,8 @@ export const POST = withAuth(async (req: NextRequest, { supabase, user }) => {
         try {
             formData = await req.formData();
         } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : 'Failed to parse form data';
-            console.error('[branding-upload] form parsing error:', err);
+            // Do not log raw parser errors — they may echo request payload details.
+            console.error('[branding-upload] form parsing error');
             return NextResponse.json(
                 { error: 'Expected multipart/form-data' },
                 { status: 400 },
@@ -62,6 +62,14 @@ export const POST = withAuth(async (req: NextRequest, { supabase, user }) => {
             return NextResponse.json(
                 { error: 'Missing or invalid "file" field' },
                 { status: 400 },
+            );
+        }
+
+        // Reject empty files early — an empty upload is never a valid branding asset.
+        if (file.size === 0) {
+            return NextResponse.json(
+                { error: 'File is empty', code: 'EMPTY_FILE' },
+                { status: 422 },
             );
         }
 
@@ -78,7 +86,7 @@ export const POST = withAuth(async (req: NextRequest, { supabase, user }) => {
         // Validate optional metadata
         let metadata;
         const metadataField = formData.get('metadata');
-        if (metadataField) {
+        if (metadataField !== null && metadataField !== undefined) {
             if (typeof metadataField !== 'string') {
                 return NextResponse.json(
                     { error: 'Metadata field must be a JSON string' },
@@ -86,26 +94,59 @@ export const POST = withAuth(async (req: NextRequest, { supabase, user }) => {
                 );
             }
 
-            try {
-                metadata = JSON.parse(metadataField);
-            } catch (err: unknown) {
-                return NextResponse.json(
-                    { error: 'Invalid metadata: must be valid JSON' },
-                    { status: 400 },
-                );
-            }
+            // Treat an empty/whitespace-only metadata field as absent rather than malformed.
+            if (metadataField.trim() !== '') {
+                try {
+                    metadata = JSON.parse(metadataField);
+                } catch (err: unknown) {
+                    return NextResponse.json(
+                        { error: 'Invalid metadata: must be valid JSON' },
+                        { status: 400 },
+                    );
+                }
 
-            const metadataValidation = validateUploadMetadata(metadata);
-            if (!metadataValidation.valid) {
-                return NextResponse.json(
-                    { error: formatValidationErrors(metadataValidation.errors) },
-                    { status: 400 },
-                );
+                // JSON.parse can yield null/primitives; metadata must be a plain object.
+                if (
+                    metadata === null ||
+                    typeof metadata !== 'object' ||
+                    Array.isArray(metadata)
+                ) {
+                    return NextResponse.json(
+                        { error: 'Invalid metadata: must be a JSON object' },
+                        { status: 400 },
+                    );
+                }
+
+                const metadataValidation = validateUploadMetadata(metadata);
+                if (!metadataValidation.valid) {
+                    return NextResponse.json(
+                        { error: formatValidationErrors(metadataValidation.errors) },
+                        { status: 400 },
+                    );
+                }
             }
         }
 
         // Validate file (type, extension, content safety)
-        const buffer = new Uint8Array(await file.arrayBuffer());
+        let buffer: Uint8Array;
+        try {
+            buffer = new Uint8Array(await file.arrayBuffer());
+        } catch (err: unknown) {
+            console.error('[branding-upload] failed to read file buffer');
+            return NextResponse.json(
+                { error: 'Failed to read uploaded file', code: 'FILE_READ_ERROR' },
+                { status: 400 },
+            );
+        }
+
+        // Guard against a truncated/empty buffer even if size metadata disagreed.
+        if (buffer.byteLength === 0) {
+            return NextResponse.json(
+                { error: 'File is empty', code: 'EMPTY_FILE' },
+                { status: 422 },
+            );
+        }
+
         const fileValidation = validateBrandingFile(file.name, file.type, file.size, buffer);
 
         if (!fileValidation.valid) {
@@ -125,8 +166,11 @@ export const POST = withAuth(async (req: NextRequest, { supabase, user }) => {
             { status: 501 },
         );
     } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Upload failed';
-        console.error('[branding-upload] unexpected error:', err);
-        return NextResponse.json({ error: msg }, { status: 500 });
+        // Never echo internal error messages back to the client.
+        console.error('[branding-upload] unexpected error');
+        return NextResponse.json(
+            { error: 'Upload failed', code: 'UPLOAD_FAILED' },
+            { status: 500 },
+        );
     }
 });
