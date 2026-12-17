@@ -108,6 +108,128 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /domains/{domain}/https:
+    get:
+      summary: Get HTTPS provisioning state for a domain
+      description: |
+        Returns the current HTTPS provisioning state for a custom domain. States
+        are `pending`, `provisioning`, `active`, `failed`, and `expired`. A
+        `failed` state includes a sanitized `errorCode` (never raw provider
+        payloads or credentials) and may be retried via the POST endpoint.
+      operationId: getDomainHttpsState
+      tags:
+        - Domains
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: Normalized custom domain name.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Current HTTPS provisioning state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HttpsProvisioningState'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden - the domain does not belong to the authenticated account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found - no domain record exists for this name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Unprocessable entity - malformed domain name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      summary: Retry HTTPS provisioning for a domain
+      description: |
+        Requests (re)provisioning of HTTPS for a custom domain. Retrying is only
+        permitted when the current state is `failed` or `expired`; retries while
+        `pending` or `provisioning` return `409 Conflict`. A retry that times out
+        upstream returns `504 Gateway Timeout` and leaves the state as `failed`
+        so it can be retried again.
+      operationId: retryDomainHttpsProvisioning
+      tags:
+        - Domains
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: Normalized custom domain name.
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Provisioning retry accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HttpsProvisioningState'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden - the domain does not belong to the authenticated account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found - no domain record exists for this name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflict - provisioning is already pending or in progress.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Unprocessable entity - malformed domain name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: Gateway timeout - upstream provisioning timed out; state remains retryable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /cron/cleanup:
     post:
       summary: Run scheduled cleanup
@@ -235,54 +357,33 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 components:
-  securitySchemes:
-    cronBearer:
-      type: http
-      scheme: bearer
-      bearerFormat: opaque
-      description: |
-        Cron authentication token. The value must match the server's
-        `CRON_SECRET` environment variable and is sent as
-        `Authorization: Bearer <CRON_SECRET>`. Enforced by the `withCronAuth`
-        middleware on every `/cron/*` route; missing or invalid tokens receive
-        `401 Unauthorized`. Never commit or expose a real secret.
   schemas:
-    Template:
+    HttpsProvisioningState:
       type: object
       required:
-        - id
-        - name
-        - createdAt
-      properties:
-        id:
-          type: string
-        name:
-          type: string
-        description:
-          type: string
-          nullable: true
-        createdAt:
-          type: string
-          format: date-time
-    Domain:
-      type: object
-      required:
-        - id
         - domain
-        - createdAt
+        - state
       properties:
-        id:
-          type: string
         domain:
           type: string
           description: Normalized custom domain name.
-        createdAt:
+        state:
+          type: string
+          enum:
+            - pending
+            - provisioning
+            - active
+            - failed
+            - expired
+          description: Current HTTPS provisioning state.
+        errorCode:
+          type: string
+          nullable: true
+          description: Sanitized error code when state is `failed`; never contains provider payloads or secrets.
+        retryable:
+          type: boolean
+          description: Whether a retry is currently permitted for this state.
+        updatedAt:
           type: string
           format: date-time
-    Error:
-      type: object
-      required:
-        - message
-      properties:
-        message:
-          type: string
+          description: Timestamp of the last state transition.
