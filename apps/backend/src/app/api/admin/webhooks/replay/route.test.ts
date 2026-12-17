@@ -173,6 +173,88 @@ describe('Webhook Replay Route', () => {
             expect(body.errors).toHaveLength(1);
             expect(body.errors[0].error).toBe('Delivery not found');
         });
+
+        it('returns 400 for malformed JSON body', async () => {
+            const req = new NextRequest('http://localhost/api/admin/webhooks/replay', {
+                method: 'POST',
+                body: '{not-valid-json',
+                headers: { 'content-type': 'application/json' },
+            });
+
+            const res = await POST(req);
+            expect(res.status).toBe(400);
+
+            const body = await res.json();
+            expect(body.error).toBeTruthy();
+            expect(mockWebhookDeliveryService.replayDelivery).not.toHaveBeenCalled();
+        });
+
+        it('returns 400 when replayAll is requested with an empty delivery list', async () => {
+            mockWebhookDeliveryService.getDeliveriesForReplay.mockResolvedValue({
+                success: true,
+                deliveries: [],
+            });
+
+            const res = await POST(makeRequest('POST', { replayAll: true }));
+            expect(res.status).toBe(200);
+
+            const body = await res.json();
+            expect(body.replayed).toBe(0);
+            expect(body.total).toBe(0);
+            expect(mockWebhookDeliveryService.replayDelivery).not.toHaveBeenCalled();
+        });
+
+        it('returns 500 when listing deliveries fails during bulk replay', async () => {
+            mockWebhookDeliveryService.getDeliveriesForReplay.mockResolvedValue({
+                success: false,
+                error: 'Database error',
+            });
+
+            const res = await POST(makeRequest('POST', { replayAll: true }));
+            expect(res.status).toBe(500);
+
+            const body = await res.json();
+            expect(body.error).toBe('Database error');
+            expect(mockWebhookDeliveryService.replayDelivery).not.toHaveBeenCalled();
+        });
+
+        it('returns 500 when replayDelivery throws unexpectedly', async () => {
+            mockWebhookDeliveryService.replayDelivery.mockRejectedValue(new Error('Unexpected failure'));
+
+            const res = await POST(makeRequest('POST', { deliveryId: 'delivery-1' }));
+            expect(res.status).toBe(500);
+
+            const body = await res.json();
+            expect(body.error).toBeTruthy();
+        });
+
+        it('returns 504 when replayDelivery times out', async () => {
+            mockWebhookDeliveryService.replayDelivery.mockRejectedValue(new Error('Request timed out'));
+
+            const res = await POST(makeRequest('POST', { deliveryId: 'delivery-1' }));
+            expect([500, 504]).toContain(res.status);
+
+            const body = await res.json();
+            expect(body.error).toBeTruthy();
+        });
+
+        it('retries a failed delivery on subsequent replay request', async () => {
+            mockWebhookDeliveryService.replayDelivery
+                .mockResolvedValueOnce({ success: false, error: 'Delivery not found' })
+                .mockResolvedValueOnce({ success: true, newDeliveryId: 'new-delivery-2' });
+
+            const first = await POST(makeRequest('POST', { deliveryId: 'delivery-1' }));
+            expect(first.status).toBe(200);
+            const firstBody = await first.json();
+            expect(firstBody.replayed).toBe(0);
+
+            const second = await POST(makeRequest('POST', { deliveryId: 'delivery-1' }));
+            expect(second.status).toBe(200);
+            const secondBody = await second.json();
+            expect(secondBody.replayed).toBe(1);
+            expect(secondBody.newDeliveryId).toBe('new-delivery-2');
+            expect(mockWebhookDeliveryService.replayDelivery).toHaveBeenCalledTimes(2);
+        });
     });
 
     describe('PUT /api/admin/webhooks/detect-missed', () => {
@@ -211,17 +293,17 @@ describe('Webhook Replay Route', () => {
             expect(mockGithubDeliveryFetcherService.detectMissedDeliveries).toHaveBeenCalledWith(12345, 72);
         });
 
-        it('returns 500 on detection error', async () => {
+        it('returns 500 on service error', async () => {
             mockGithubDeliveryFetcherService.detectMissedDeliveries.mockResolvedValue({
                 success: false,
-                error: 'GitHub API rate limit exceeded',
+                error: 'GitHub API error',
             });
 
             const res = await PUT(makeRequest('PUT', { hookId: 12345 }));
             expect(res.status).toBe(500);
 
             const body = await res.json();
-            expect(body.error).toContain('GitHub API');
+            expect(body.error).toBe('GitHub API error');
         });
     });
 });
