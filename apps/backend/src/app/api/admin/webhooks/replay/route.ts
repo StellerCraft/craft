@@ -119,7 +119,23 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
     const log = createLogger({ correlationId, service: 'webhook-replay-admin' });
 
     try {
-        const body = await req.json();
+        let body: any;
+        try {
+            body = await req.json();
+        } catch {
+            return NextResponse.json(
+                { error: 'Invalid JSON body' },
+                { status: 400 }
+            );
+        }
+
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return NextResponse.json(
+                { error: 'Request body must be a JSON object' },
+                { status: 400 }
+            );
+        }
+
         const { deliveryId, replayAll, hookId } = body;
 
         log.info('Webhook replay requested', { deliveryId, replayAll, hookId });
@@ -135,6 +151,27 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
         if (deliveryId && replayAll) {
             return NextResponse.json(
                 { error: 'Cannot specify both deliveryId and replayAll' },
+                { status: 400 }
+            );
+        }
+
+        if (deliveryId !== undefined && (typeof deliveryId !== 'string' || deliveryId.trim() === '')) {
+            return NextResponse.json(
+                { error: 'deliveryId must be a non-empty string' },
+                { status: 400 }
+            );
+        }
+
+        if (replayAll !== undefined && typeof replayAll !== 'boolean') {
+            return NextResponse.json(
+                { error: 'replayAll must be a boolean' },
+                { status: 400 }
+            );
+        }
+
+        if (hookId !== undefined && hookId !== null && (typeof hookId !== 'number' || !Number.isFinite(hookId))) {
+            return NextResponse.json(
+                { error: 'hookId must be a number' },
                 { status: 400 }
             );
         }
@@ -228,63 +265,6 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
         return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
     } catch (error: any) {
         log.error('Unexpected error during webhook replay', error);
-        return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
-    }
-});
-
-/**
- * PUT /api/admin/webhooks/detect-missed
- *
- * Detects missed webhook deliveries by comparing GitHub's delivery log
- * against our database records.
- *
- * Request body:
- *   - hookId: number (required) - GitHub webhook ID
- *   - lookbackHours: number (optional) - How many hours back to check (default: 24)
- *
- * Returns:
- *   - success: boolean
- *   - missedCount: number - Count of missed deliveries detected
- */
-export const PUT = withGitHubWebhookAuth(async (req: NextRequest) => {
-    const correlationId = resolveCorrelationId(req);
-    const log = createLogger({ correlationId, service: 'webhook-missed-detection' });
-
-    try {
-        const body = await req.json();
-        const { hookId, lookbackHours = 24 } = body;
-
-        if (!hookId) {
-            return NextResponse.json({ error: 'hookId is required' }, { status: 400 });
-        }
-
-        log.info('Detecting missed deliveries', { hookId, lookbackHours });
-
-        const result = await githubDeliveryFetcherService.detectMissedDeliveries(
-            hookId,
-            lookbackHours
-        );
-
-        if (!result.success) {
-            log.error('Failed to detect missed deliveries', undefined, {
-                error: result.error,
-            });
-            return NextResponse.json(
-                { error: result.error || 'Failed to detect missed deliveries' },
-                { status: 500 }
-            );
-        }
-
-        log.info('Missed deliveries detected', { missedCount: result.missedCount });
-
-        const res = NextResponse.json({
-            success: true,
-            missedCount: result.missedCount || 0,
-        });
-        res.headers.set(CORRELATION_ID_HEADER, correlationId);
-        return res;
-    } catch (error: any) {
-        log.error('Unexpected error detecting missed deliveries', error);
         return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
     }
 });

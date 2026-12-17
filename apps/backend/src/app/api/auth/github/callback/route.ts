@@ -54,11 +54,29 @@ function redirectError(base: string, reason: string): NextResponse {
     return NextResponse.redirect(`${base}/app?github=error&reason=${reason}`);
 }
 
+/**
+ * GitHub App installation IDs are positive integers. GitHub may echo the value
+ * as a string, an empty string, or omit it entirely depending on the flow.
+ * Returns a normalised numeric string, or null when the value is absent or
+ * malformed so callers can safely ignore it instead of persisting garbage.
+ */
+function parseInstallationId(raw: string | null): string | null {
+    if (raw === null) return null;
+    const trimmed = raw.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    // Guard against values that exceed Number.MAX_SAFE_INTEGER.
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed)) return null;
+    return String(parsed);
+}
+
 export async function GET(req: NextRequest): Promise<NextResponse> {
     const { searchParams, origin } = new URL(req.url);
 
     const code = searchParams.get('code');
     const state = searchParams.get('state');
+    const rawInstallationId = searchParams.get('installation_id');
+    const setupAction = searchParams.get('setup_action');
 
     // ── 1. Require code ───────────────────────────────────────────────────────
     if (!code) {
@@ -70,6 +88,13 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     if (!storedState || storedState !== state) {
         return redirectError(origin, 'state_mismatch');
     }
+
+    // ── 2b. Validate optional installation parameters ─────────────────────────
+    // Malformed installation_id values are ignored rather than failing the
+    // whole OAuth flow; the installation can be reconciled later.
+    const installationId = parseInstallationId(rawInstallationId);
+    const validSetupAction =
+        setupAction === 'install' || setupAction === 'update' ? setupAction : null;
 
     // ── 3. Exchange code for access token ─────────────────────────────────────
     let accessToken: string;
@@ -144,14 +169,24 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     }
 
     // ── 7. Persist connection on the profile ──────────────────────────────────
+    const profileUpdate: Record<string, unknown> = {
+        github_connected: true,
+        github_username: githubUsername,
+        github_token_encrypted: encryptToken(accessToken),
+        updated_at: new Date().toISOString(),
+    };
+
+    // Only persist installation metadata when GitHub supplied a valid value.
+    if (installationId !== null) {
+        profileUpdate.github_installation_id = installationId;
+    }
+    if (validSetupAction !== null) {
+        profileUpdate.github_setup_action = validSetupAction;
+    }
+
     const { error: dbError } = await supabase
         .from('profiles')
-        .update({
-            github_connected: true,
-            github_username: githubUsername,
-            github_token_encrypted: encryptToken(accessToken),
-            updated_at: new Date().toISOString(),
-        })
+        .update(profileUpdate)
         .eq('id', user.id);
 
     if (dbError) {
