@@ -22,6 +22,12 @@ info:
     Accepted file types: `image/png`, `image/jpeg`, `image/svg+xml`, `image/webp`.
     Uploads that exceed the size limit return `413`; uploads with an unsupported
     file type or otherwise invalid payload return `422`.
+
+    ## Profile field validation
+
+    Profile fields are validated server-side. Empty or whitespace-only values
+    are rejected with `422`; malformed values (e.g. invalid email or URL) return
+    `422` with a field-level error. Unauthorized updates return `401`/`403`.
 servers:
   - url: /api
     description: API base path
@@ -48,6 +54,57 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /profile:
+    patch:
+      summary: Update profile fields
+      description: |
+        Updates the authenticated user's profile fields. Validation is enforced
+        server-side: empty or whitespace-only values and malformed values are
+        rejected with `422` and a field-level error. Unauthorized requests are
+        rejected with `401`; requests for another user's profile are rejected
+        with `403`.
+      operationId: updateProfile
+      tags:
+        - Profile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProfileUpdate'
+      responses:
+        '200':
+          description: Profile updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Profile'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden - cannot update another user's profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: |
+            Unprocessable entity - validation failed. Returned for empty or
+            whitespace-only values and malformed field values.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
         '500':
           description: Internal server error
           content:
@@ -210,6 +267,66 @@ components:
         createdAt:
           type: string
           format: date-time
+    Profile:
+      type: object
+      required:
+        - id
+        - displayName
+      properties:
+        id:
+          type: string
+        displayName:
+          type: string
+          minLength: 1
+        bio:
+          type: string
+          nullable: true
+        email:
+          type: string
+          format: email
+          nullable: true
+        website:
+          type: string
+          format: uri
+          nullable: true
+    ProfileUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        displayName:
+          type: string
+          minLength: 1
+          description: Must not be empty or whitespace-only.
+        bio:
+          type: string
+          nullable: true
+        email:
+          type: string
+          format: email
+          nullable: true
+        website:
+          type: string
+          format: uri
+          nullable: true
+    ValidationError:
+      type: object
+      required:
+        - message
+      properties:
+        message:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - field
+              - message
+            properties:
+              field:
+                type: string
+              message:
+                type: string
     Error:
       type: object
       required:

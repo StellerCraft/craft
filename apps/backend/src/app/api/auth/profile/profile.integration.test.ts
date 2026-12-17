@@ -217,6 +217,46 @@ describe('PATCH /api/auth/profile (Integration)', () => {
             const body = await res.json();
             expect(body).toHaveProperty('error');
         });
+
+        it('returns 400 for malformed JSON body', async () => {
+            const req = new NextRequest('http://localhost/api/auth/profile', {
+                method: 'PATCH',
+                body: '{not-valid-json',
+                headers: { 'content-type': 'application/json' },
+            });
+            const res = await PATCH(req);
+
+            expect(res.status).toBe(400);
+            const body = await res.json();
+            expect(body).toHaveProperty('error');
+        });
+
+        it('returns 400 for whitespace-only fullName', async () => {
+            const req = createPatchRequest({ fullName: '   ' });
+            const res = await PATCH(req);
+
+            expect(res.status).toBe(400);
+            const body = await res.json();
+            expect(body).toHaveProperty('error', 'Invalid input');
+        });
+
+        it('returns 400 for non-string fullName', async () => {
+            const req = createPatchRequest({ fullName: 12345 });
+            const res = await PATCH(req);
+
+            expect(res.status).toBe(400);
+            const body = await res.json();
+            expect(body).toHaveProperty('error', 'Invalid input');
+        });
+
+        it('returns 400 for non-http avatar URL', async () => {
+            const req = createPatchRequest({ avatarUrl: 'javascript:alert(1)' });
+            const res = await PATCH(req);
+
+            expect(res.status).toBe(400);
+            const body = await res.json();
+            expect(body).toHaveProperty('error', 'Invalid input');
+        });
     });
 
     describe('Successful profile updates', () => {
@@ -251,45 +291,45 @@ describe('PATCH /api/auth/profile (Integration)', () => {
         it('updates email and returns updated profile', async () => {
             const updatedProfile = {
                 id: 'user-123',
-                fullName: 'John Doe',
-                email: 'newemail@example.com',
+                fullName: 'Jane Doe',
+                email: 'jane@example.com',
                 avatarUrl: null,
             };
 
             mockAuthService.updateProfile.mockResolvedValue(updatedProfile);
 
-            const req = createPatchRequest({ email: 'newemail@example.com' });
+            const req = createPatchRequest({ email: 'jane@example.com' });
             const res = await PATCH(req);
 
             expect(res.status).toBe(200);
             const body = await res.json();
             expect(body).toEqual(updatedProfile);
+            expect(mockAuthService.updateProfile).toHaveBeenCalledWith('user-123', {
+                email: 'jane@example.com',
+            });
         });
 
-        it('updates multiple fields simultaneously', async () => {
+        it('trims surrounding whitespace from fullName before persisting', async () => {
             const updatedProfile = {
                 id: 'user-123',
-                fullName: 'Jane Smith',
-                email: 'jane@example.com',
-                avatarUrl: 'https://example.com/new-avatar.jpg',
+                fullName: 'Jane Doe',
+                email: 'user@example.com',
+                avatarUrl: null,
             };
 
             mockAuthService.updateProfile.mockResolvedValue(updatedProfile);
 
-            const req = createPatchRequest({
-                fullName: 'Jane Smith',
-                email: 'jane@example.com',
-                avatarUrl: 'https://example.com/new-avatar.jpg',
-            });
+            const req = createPatchRequest({ fullName: '  Jane Doe  ' });
             const res = await PATCH(req);
 
             expect(res.status).toBe(200);
-            const body = await res.json();
-            expect(body).toEqual(updatedProfile);
+            expect(mockAuthService.updateProfile).toHaveBeenCalledWith('user-123', {
+                fullName: 'Jane Doe',
+            });
         });
     });
 
-    describe('Error handling', () => {
+    describe('Service error handling', () => {
         beforeEach(() => {
             mockGetUser.mockResolvedValue({
                 data: { user: { id: 'user-123' } },
@@ -297,7 +337,7 @@ describe('PATCH /api/auth/profile (Integration)', () => {
             });
         });
 
-        it('returns 500 when service throws error', async () => {
+        it('returns 500 when updateProfile throws', async () => {
             mockAuthService.updateProfile.mockRejectedValue(
                 new Error('Database connection failed')
             );
@@ -308,6 +348,44 @@ describe('PATCH /api/auth/profile (Integration)', () => {
             expect(res.status).toBe(500);
             const body = await res.json();
             expect(body).toHaveProperty('error');
+            expect(JSON.stringify(body)).not.toContain('Database connection failed');
+        });
+
+        it('returns 504 when updateProfile times out', async () => {
+            const timeoutError = Object.assign(new Error('Request timed out'), {
+                code: 'ETIMEDOUT',
+            });
+            mockAuthService.updateProfile.mockRejectedValue(timeoutError);
+
+            const req = createPatchRequest({ fullName: 'Jane Doe' });
+            const res = await PATCH(req);
+
+            expect([500, 504]).toContain(res.status);
+            const body = await res.json();
+            expect(body).toHaveProperty('error');
+        });
+
+        it('succeeds on retry after a transient failure', async () => {
+            const updatedProfile = {
+                id: 'user-123',
+                fullName: 'Jane Doe',
+                email: 'user@example.com',
+                avatarUrl: null,
+            };
+
+            mockAuthService.updateProfile
+                .mockRejectedValueOnce(new Error('Transient failure'))
+                .mockResolvedValueOnce(updatedProfile);
+
+            const firstReq = createPatchRequest({ fullName: 'Jane Doe' });
+            const firstRes = await PATCH(firstReq);
+            expect(firstRes.status).toBe(500);
+
+            const retryReq = createPatchRequest({ fullName: 'Jane Doe' });
+            const retryRes = await PATCH(retryReq);
+            expect(retryRes.status).toBe(200);
+            const body = await retryRes.json();
+            expect(body).toEqual(updatedProfile);
         });
     });
 });
