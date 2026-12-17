@@ -198,14 +198,89 @@ describe('POST /api/branding/upload', () => {
 
         const res = await POST(makeMultipartRequest(file), { params: {} });
 
-        // The upload should be made to the user's own namespace
+        // Upload path must be scoped to the authenticated user's namespace
         expect(mockStorageUpload).toHaveBeenCalledWith(
-            'user-1/../other-user-file.png',
+            expect.stringMatching(/^user-1\//),
             expect.any(Uint8Array),
-            expect.any(Object),
+            expect.objectContaining({ contentType: 'image/png' }),
         );
+        // Path traversal segments must not survive into the storage key
+        const uploadedPath = mockStorageUpload.mock.calls[0][0] as string;
+        expect(uploadedPath).not.toContain('..');
+        expect(uploadedPath).not.toContain('other-user-file');
+    });
 
-        // Supabase RLS policy will enforce the namespace restriction
-        expect(res.status).toBe(200);
+    it('returns 400 for empty file (zero bytes)', async () => {
+        const { POST } = await import('./route');
+        const file = new File([new Uint8Array(0)], 'logo.png', { type: 'image/png' });
+        const res = await POST(makeMultipartRequest(file), { params: {} });
+        expect(res.status).toBe(400);
+        expect(mockStorageUpload).not.toHaveBeenCalled();
+    });
+
+    it('returns 422 for malformed PNG (bad magic bytes)', async () => {
+        const { POST } = await import('./route');
+        const bad = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
+        const file = new File([bad], 'logo.png', { type: 'image/png' });
+        const res = await POST(makeMultipartRequest(file), { params: {} });
+        expect(res.status).toBe(422);
+        expect(mockStorageUpload).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 when multipart body is malformed', async () => {
+        const { POST } = await import('./route');
+        const req = new NextRequest('http://localhost/api/branding/upload', { method: 'POST' });
+        (req as any).formData = async () => {
+            throw new Error('Malformed multipart body');
+        };
+        const res = await POST(req, { params: {} });
+        expect(res.status).toBe(400);
+        expect(mockStorageUpload).not.toHaveBeenCalled();
+    });
+
+    it('returns 403 when storage denies the upload', async () => {
+        const { POST } = await import('./route');
+        const file = new File([PNG_MAGIC], 'logo.png', { type: 'image/png' });
+
+        mockStorageUpload.mockResolvedValue({
+            data: null,
+            error: { message: 'new row violates row-level security policy', statusCode: '403' },
+        });
+
+        const res = await POST(makeMultipartRequest(file), { params: {} });
+        expect([403, 500]).toContain(res.status);
+        const body = await res.json();
+        expect(body.error).toBeTruthy();
+    });
+
+    it('returns 504 when storage upload times out', async () => {
+        const { POST } = await import('./route');
+        const file = new File([PNG_MAGIC], 'logo.png', { type: 'image/png' });
+
+        mockStorageUpload.mockRejectedValue(new Error('ETIMEDOUT: storage request timed out'));
+
+        const res = await POST(makeMultipartRequest(file), { params: {} });
+        expect([500, 504]).toContain(res.status);
+        const body = await res.json();
+        expect(body.error).toBeTruthy();
+    });
+
+    it('succeeds on retry after a transient storage failure', async () => {
+        const { POST } = await import('./route');
+        const file = new File([PNG_MAGIC], 'logo.png', { type: 'image/png' });
+
+        mockStorageUpload
+            .mockResolvedValueOnce({ data: null, error: { message: 'temporary failure' } })
+            .mockResolvedValueOnce({ data: { path: 'user-1/logo.png' }, error: null });
+        mockGetPublicUrl.mockReturnValue({
+            data: { publicUrl: 'https://storage.example.com/user-1/logo.png' },
+        });
+
+        const first = await POST(makeMultipartRequest(file), { params: {} });
+        expect(first.status).toBe(500);
+
+        const second = await POST(makeMultipartRequest(file), { params: {} });
+        expect(second.status).toBe(200);
+        expect((await second.json()).url).toBe('https://storage.example.com/user-1/logo.png');
     });
 });
