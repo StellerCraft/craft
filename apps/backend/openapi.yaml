@@ -54,6 +54,83 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /analytics/full-text:
+    get:
+      summary: Search analytics records with full-text pagination
+      description: |
+        Returns analytics records matching a full-text query using deterministic
+        cursor-based pagination. Results are ordered by a stable tie-breaker so
+        pages never overlap or skip records.
+
+        Pagination edge cases:
+        - `limit` must be an integer between 1 and 100 (default 20). Values that
+          are non-numeric, zero, negative, or above 100 are rejected with `400`.
+        - `cursor` is an opaque token returned in `nextCursor`. A malformed or
+          tampered cursor is rejected with `400` rather than silently ignored.
+        - When no further results exist, `nextCursor` is `null` and `hasMore` is
+          `false`.
+        - An empty result set returns `200` with an empty `items` array.
+      operationId: searchAnalyticsFullText
+      tags:
+        - Analytics
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Full-text search query. Empty or whitespace-only queries return an empty result set.
+          schema:
+            type: string
+            maxLength: 512
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of records to return per page (1-100).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque pagination cursor from a previous response's `nextCursor`.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: A page of analytics records
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsFullTextPage'
+        '400':
+          description: |
+            Bad request - malformed `limit` or `cursor`, or invalid query
+            parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                message: 'Invalid pagination cursor'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden - the caller lacks access to analytics data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /cron/cleanup:
     post:
       summary: Run scheduled cleanup
@@ -210,6 +287,25 @@ components:
         createdAt:
           type: string
           format: date-time
+    AnalyticsFullTextPage:
+      type: object
+      required:
+        - items
+        - hasMore
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        hasMore:
+          type: boolean
+          description: Whether more records are available after this page.
+        nextCursor:
+          type: string
+          nullable: true
+          description: Opaque cursor for the next page, or `null` when `hasMore` is `false`.
     Error:
       type: object
       required:

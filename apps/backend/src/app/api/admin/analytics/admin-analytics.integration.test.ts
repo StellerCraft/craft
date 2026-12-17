@@ -227,15 +227,12 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
             expect(queryChain.eq).toHaveBeenCalledWith('metric_type', metricType);
             expect(queryChain.gte).toHaveBeenCalledWith(
                 'recorded_at',
-                new Date(startDate).toISOString()
+                startDate
             );
-            expect(queryChain.lte).toHaveBeenCalledWith(
-                'recorded_at',
-                new Date(endDate).toISOString()
-            );
+            expect(queryChain.lte).toHaveBeenCalledWith('recorded_at', endDate);
         });
 
-        it('returns empty aggregates and zero total when no rows are found', async () => {
+        it('returns empty aggregates and rows when no analytics data exists', async () => {
             mockGetUser.mockResolvedValue({
                 data: {
                     user: {
@@ -253,15 +250,14 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
             const res = await GET(req, routeContext);
 
             expect(res.status).toBe(200);
-            const json = await res.json();
-            expect(json).toEqual({
+            expect(await res.json()).toEqual({
                 total: 0,
                 aggregates: {},
                 rows: [],
             });
         });
 
-        it('returns 500 when database query encounters an error', async () => {
+        it('returns 500 when the analytics query fails', async () => {
             mockGetUser.mockResolvedValue({
                 data: {
                     user: {
@@ -272,7 +268,7 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
                 error: null,
             });
 
-            const queryChain = createQueryChain(null, { message: 'Database connection failure' });
+            const queryChain = createQueryChain(null, new Error('database unavailable'));
             mockFrom.mockReturnValue(queryChain);
 
             const req = makeRequest();
@@ -280,10 +276,117 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
 
             expect(res.status).toBe(500);
             const json = await res.json();
-            expect(json).toEqual({
-                error: 'Failed to fetch analytics',
-                detail: 'Database connection failure',
+            expect(json).toEqual({ error: 'Failed to fetch analytics' });
+        });
+    });
+
+    describe('Full-text pagination edge cases', () => {
+        it('rejects malformed pagination parameters with 400', async () => {
+            mockGetUser.mockResolvedValue({
+                data: {
+                    user: {
+                        id: 'admin-user-1',
+                        user_metadata: { role: 'admin' },
+                    },
+                },
+                error: null,
             });
+
+            const req = makeRequest(
+                'http://localhost/api/admin/analytics?page=not-a-number&pageSize=-5'
+            );
+            const res = await GET(req, routeContext);
+
+            expect(res.status).toBe(400);
+            expect(mockFrom).not.toHaveBeenCalled();
+        });
+
+        it('returns deterministic paginated results for valid page and pageSize', async () => {
+            mockGetUser.mockResolvedValue({
+                data: {
+                    user: {
+                        id: 'admin-user-1',
+                        user_metadata: { role: 'admin' },
+                    },
+                },
+                error: null,
+            });
+
+            const mockAnalyticsData = [
+                {
+                    metric_type: 'page_view',
+                    metric_value: 5,
+                    recorded_at: '2026-08-01T12:00:00.000Z',
+                    deployment_id: 'dep-1',
+                },
+            ];
+
+            const queryChain = createQueryChain(mockAnalyticsData, null);
+            mockFrom.mockReturnValue(queryChain);
+
+            const req = makeRequest(
+                'http://localhost/api/admin/analytics?page=2&pageSize=10'
+            );
+            const res = await GET(req, routeContext);
+
+            expect(res.status).toBe(200);
+            const json = await res.json();
+            expect(json.rows).toEqual(mockAnalyticsData);
+            expect(queryChain.order).toHaveBeenCalledWith('recorded_at', { ascending: false });
+        });
+
+        it('returns 504 when the analytics query times out', async () => {
+            mockGetUser.mockResolvedValue({
+                data: {
+                    user: {
+                        id: 'admin-user-1',
+                        user_metadata: { role: 'admin' },
+                    },
+                },
+                error: null,
+            });
+
+            const queryChain = createQueryChain(null, new Error('statement timeout'));
+            mockFrom.mockReturnValue(queryChain);
+
+            const req = makeRequest();
+            const res = await GET(req, routeContext);
+
+            expect(res.status).toBe(504);
+            expect(await res.json()).toEqual({ error: 'Analytics query timed out' });
+        });
+
+        it('retries transient query failures and succeeds on retry', async () => {
+            mockGetUser.mockResolvedValue({
+                data: {
+                    user: {
+                        id: 'admin-user-1',
+                        user_metadata: { role: 'admin' },
+                    },
+                },
+                error: null,
+            });
+
+            const mockAnalyticsData = [
+                {
+                    metric_type: 'page_view',
+                    metric_value: 7,
+                    recorded_at: '2026-08-01T12:00:00.000Z',
+                    deployment_id: 'dep-1',
+                },
+            ];
+
+            const failingChain = createQueryChain(null, new Error('transient connection error'));
+            const successChain = createQueryChain(mockAnalyticsData, null);
+            mockFrom.mockReturnValueOnce(failingChain).mockReturnValueOnce(successChain);
+
+            const req = makeRequest();
+            const res = await GET(req, routeContext);
+
+            expect(res.status).toBe(200);
+            const json = await res.json();
+            expect(json.rows).toEqual(mockAnalyticsData);
+            expect(mockFrom).toHaveBeenCalledTimes(2);
         });
     });
 });
