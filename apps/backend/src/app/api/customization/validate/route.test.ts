@@ -92,6 +92,74 @@ describe('POST /api/customization/validate', () => {
         expect(res.status).toBe(400);
     });
 
+    it('returns 400 for an empty request body', async () => {
+        const { POST } = await import('./route');
+        const req = new NextRequest('http://localhost/api/customization/validate', {
+            method: 'POST',
+            body: '',
+            headers: { 'Content-Type': 'application/json' },
+        });
+        const res = await POST(req, { params: {} });
+        expect(res.status).toBe(400);
+        const body = await res.json();
+        expect(body.valid).toBe(false);
+        expect(Array.isArray(body.errors)).toBe(true);
+    });
+
+    it('returns 422 with normalized errors for malformed payload shapes', async () => {
+        const { POST } = await import('./route');
+        const res = await POST(makeRequest({ branding: 'not-an-object', features: null, stellar: [] }), { params: {} });
+        expect(res.status).toBe(422);
+        const body = await res.json();
+        expect(body.valid).toBe(false);
+        expect(Array.isArray(body.errors)).toBe(true);
+        expect(body.errors.length).toBeGreaterThan(0);
+        for (const err of body.errors) {
+            expect(typeof err.field).toBe('string');
+            expect(typeof err.code).toBe('string');
+            expect(typeof err.message).toBe('string');
+        }
+    });
+
+    it('returns 401 and does not leak details when access is denied', async () => {
+        mockGetUser.mockResolvedValue({ data: { user: null }, error: { message: 'invalid token' } });
+        const { POST } = await import('./route');
+        const res = await POST(makeRequest(valid), { params: {} });
+        expect(res.status).toBe(401);
+        const body = await res.json();
+        expect(body.valid).toBe(false);
+        expect(JSON.stringify(body)).not.toContain('invalid token');
+    });
+
+    it('returns a normalized 504 error when auth lookup times out', async () => {
+        mockGetUser.mockRejectedValue(new Error('ETIMEDOUT: upstream provider timeout'));
+        const { POST } = await import('./route');
+        const res = await POST(makeRequest(valid), { params: {} });
+        expect(res.status).toBe(504);
+        const body = await res.json();
+        expect(body.valid).toBe(false);
+        expect(Array.isArray(body.errors)).toBe(true);
+        expect(JSON.stringify(body)).not.toContain('ETIMEDOUT');
+        expect(JSON.stringify(body)).not.toContain('upstream provider');
+    });
+
+    it('returns a normalized 500 error on transient failure and succeeds on retry', async () => {
+        mockGetUser.mockRejectedValueOnce(new Error('connection reset by peer'));
+        const { POST } = await import('./route');
+        const failed = await POST(makeRequest(valid), { params: {} });
+        expect(failed.status).toBe(500);
+        const failedBody = await failed.json();
+        expect(failedBody.valid).toBe(false);
+        expect(JSON.stringify(failedBody)).not.toContain('connection reset');
+
+        mockGetUser.mockResolvedValue({ data: { user: fakeUser }, error: null });
+        const retried = await POST(makeRequest(valid), { params: {} });
+        expect(retried.status).toBe(200);
+        const retriedBody = await retried.json();
+        expect(retriedBody.valid).toBe(true);
+        expect(retriedBody.errors).toEqual([]);
+    });
+
     it('normalizes custom domains idempotently', async () => {
         const { POST } = await import('./route');
         await fc.assert(

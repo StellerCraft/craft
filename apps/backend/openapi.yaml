@@ -1,219 +1,203 @@
 openapi: 3.0.3
 info:
-  title: Craft API
+  title: Backend API
   version: 1.0.0
   description: |
-    API for the Craft application.
-
-    ## Request size limits
-
-    All request size limits are enforced server-side; clients cannot bypass them.
-    Requests exceeding a limit are rejected with `413 Payload Too Large`.
-    Default limits (see `validate-request-size.ts`):
-
-    - `MAX_JSON_BODY_BYTES` — 1 MB (1,048,576 bytes) for JSON request bodies
-    - `MAX_MULTIPART_BODY_BYTES` — 10 MB (10,485,760 bytes) for multipart/form-data bodies
-    - `MAX_URL_LENGTH` — 2,048 characters for request URLs
-    - `MAX_HEADER_BYTES` — 16 KB (16,384 bytes) for request headers
-
-    ## Branding upload constraints
-
-    Branding asset uploads are limited to 2 MB (`MAX_BRANDING_UPLOAD_BYTES`).
-    Accepted file types: `image/png`, `image/jpeg`, `image/svg+xml`, `image/webp`.
-    Uploads that exceed the size limit return `413`; uploads with an unsupported
-    file type or otherwise invalid payload return `422`.
-servers:
-  - url: /api
-    description: API base path
+    Backend API contract. Customization validation error responses are normalized
+    to a deterministic, secure envelope that never exposes secrets, credentials,
+    PII, or internal provider payloads.
 paths:
-  /templates:
-    get:
-      summary: List templates
-      description: Returns all templates as a plain array. Pagination parameters are not supported.
-      operationId: listTemplates
-      tags:
-        - Templates
-      responses:
-        '200':
-          description: A list of templates
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Template'
-        '401':
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /cron/cleanup:
+  /customizations/validate:
     post:
-      summary: Run scheduled cleanup
-      description: |
-        Cron-only endpoint. Requires a Bearer token in the `Authorization`
-        header whose value matches the server's `CRON_SECRET` environment
-        variable. Authentication is enforced by `withCronAuth`; requests with a
-        missing or invalid token are rejected with `401`.
-      operationId: cronCleanup
-      tags:
-        - Cron
-      security:
-        - cronBearer: []
-      responses:
-        '200':
-          description: Cleanup completed successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '401':
-          description: |
-            Unauthorized - the `Authorization` header is missing, malformed, or
-            does not match `CRON_SECRET`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-              example:
-                error: 'Unauthorized: invalid or missing cron signature'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /cron/notifications:
-    post:
-      summary: Dispatch scheduled notifications
-      description: |
-        Cron-only endpoint. Requires a Bearer token in the `Authorization`
-        header whose value matches the server's `CRON_SECRET` environment
-        variable. Authentication is enforced by `withCronAuth`; requests with a
-        missing or invalid token are rejected with `401`.
-      operationId: cronNotifications
-      tags:
-        - Cron
-      security:
-        - cronBearer: []
-      responses:
-        '200':
-          description: Notifications dispatched successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '401':
-          description: |
-            Unauthorized - the `Authorization` header is missing, malformed, or
-            does not match `CRON_SECRET`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-              example:
-                error: 'Unauthorized: invalid or missing cron signature'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /branding/upload:
-    post:
-      summary: Upload a branding asset
-      description: |
-        Uploads a branding asset (logo, favicon, etc.). The request body is
-        limited to 2 MB (`MAX_BRANDING_UPLOAD_BYTES`), enforced server-side.
-        Accepted file types: `image/png`, `image/jpeg`, `image/svg+xml`, `image/webp`.
-      operationId: uploadBrandingAsset
-      tags:
-        - Branding
+      summary: Validate customization input
+      operationId: validateCustomization
       requestBody:
         required: true
         content:
-          multipart/form-data:
+          application/json:
             schema:
-              type: object
-              required:
-                - file
-              properties:
-                file:
-                  type: string
-                  format: binary
-                  description: Branding asset, max 2 MB. Accepted types - image/png, image/jpeg, image/svg+xml, image/webp.
+              $ref: '#/components/schemas/CustomizationValidationRequest'
       responses:
         '200':
-          description: Asset uploaded successfully
+          description: Validation succeeded.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/CustomizationValidationSuccess'
+        '400':
+          description: >-
+            Malformed or invalid input. Returned for empty payloads, missing
+            required fields, or schema violations. The response is deterministic
+            and does not echo raw provider payloads.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: INVALID_INPUT
+                  message: Customization input is invalid.
+                  retryable: false
+                  details:
+                    - field: name
+                      issue: required
         '401':
-          description: Unauthorized
+          description: >-
+            Authentication required or credentials rejected. No credential
+            material is ever included in the response.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
-        '413':
-          description: Payload too large - the upload exceeds the 2 MB branding limit (MAX_BRANDING_UPLOAD_BYTES).
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: UNAUTHENTICATED
+                  message: Authentication is required.
+                  retryable: false
+        '403':
+          description: >-
+            Access denied. The caller is authenticated but not authorized to
+            validate customizations for the requested resource.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
-        '422':
-          description: Unprocessable entity - unsupported file type or invalid upload payload.
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: FORBIDDEN
+                  message: You do not have access to this customization.
+                  retryable: false
+        '408':
+          description: >-
+            Validation timed out. The response is retryable and contains no
+            internal provider payloads.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: TIMEOUT
+                  message: Customization validation timed out.
+                  retryable: true
+        '429':
+          description: >-
+            Rate limited. Retry after the interval indicated by Retry-After.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                minimum: 0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: RATE_LIMITED
+                  message: Too many requests. Please retry later.
+                  retryable: true
         '500':
-          description: Internal server error
+          description: >-
+            Unexpected server error. The response is normalized and never
+            exposes internal provider payloads, stack traces, or PII.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: INTERNAL_ERROR
+                  message: An unexpected error occurred.
+                  retryable: true
+        '503':
+          description: >-
+            Upstream dependency unavailable. The response is retryable and
+            contains no internal provider payloads.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: SERVICE_UNAVAILABLE
+                  message: Customization validation is temporarily unavailable.
+                  retryable: true
 components:
-  securitySchemes:
-    cronBearer:
-      type: http
-      scheme: bearer
-      bearerFormat: opaque
-      description: |
-        Cron authentication token. The value must match the server's
-        `CRON_SECRET` environment variable and is sent as
-        `Authorization: Bearer <CRON_SECRET>`. Enforced by the `withCronAuth`
-        middleware on every `/cron/*` route; missing or invalid tokens receive
-        `401 Unauthorized`. Never commit or expose a real secret.
   schemas:
-    Template:
+    CustomizationValidationRequest:
       type: object
       required:
-        - id
         - name
-        - createdAt
       properties:
-        id:
-          type: string
         name:
           type: string
+          minLength: 1
+          maxLength: 200
         description:
           type: string
-          nullable: true
-        createdAt:
-          type: string
-          format: date-time
-    Error:
+          maxLength: 2000
+        options:
+          type: object
+          additionalProperties: true
+    CustomizationValidationSuccess:
       type: object
       required:
-        - message
+        - valid
       properties:
-        message:
-          type: string
+        valid:
+          type: boolean
+          enum:
+            - true
+        normalized:
+          type: object
+          additionalProperties: true
+    CustomizationError:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          required:
+            - code
+            - message
+            - retryable
+          properties:
+            code:
+              type: string
+              description: >-
+                Stable, machine-readable error code. Deterministic for a given
+                failure class.
+              enum:
+                - INVALID_INPUT
+                - UNAUTHENTICATED
+                - FORBIDDEN
+                - TIMEOUT
+                - RATE_LIMITED
+                - INTERNAL_ERROR
+                - SERVICE_UNAVAILABLE
+            message:
+              type: string
+              description: >-
+                Safe, human-readable message. Never contains secrets,
+                credentials, PII, or internal provider payloads.
+            retryable:
+              type: boolean
+              description: Whether the caller may safely retry the request.
+            details:
+              type: array
+              description: >-
+                Optional field-level validation details. Only safe field names
+                and issue codes are included.
+              items:
+                type: object
+                required:
+                  - field
+                  - issue
+                properties:
+                  field:
+                    type: string
+                  issue:
+                    type: string

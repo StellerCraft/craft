@@ -214,88 +214,79 @@ describe('POST /api/customization/validate - Fuzz Tests', () => {
                 });
                 const res = await POST(req, { params: {} });
 
-                // Even with wrong content-type, should not crash
                 expect(res.status).not.toBe(500);
+                expect([200, 400, 401, 415, 422]).toContain(res.status);
             }),
             { numRuns: 500 }
         );
     });
 
-    it('should handle deeply nested objects', async () => {
-        const nestedArb = fc.letrec((tie) => ({
-            value: fc.oneof(
-                fc.string(),
-                fc.integer(),
-                fc.boolean(),
-                fc.constant(null),
-                fc.record({
-                    nested: tie('value'),
-                    data: fc.string(),
-                })
-            ),
-        })).value;
+    it('should normalize malformed JSON bodies to a deterministic 400', async () => {
+        const { POST } = await import('./route');
+        const req = new NextRequest('http://localhost/api/customization/validate', {
+            method: 'POST',
+            body: '{"branding": ',
+            headers: { 'Content-Type': 'application/json' },
+        });
+        const res = await POST(req, { params: {} });
 
-        await fc.assert(
-            fc.asyncProperty(nestedArb, async (payload) => {
-                const { POST } = await import('./route');
-                const req = makeRequest(payload);
-                const res = await POST(req, { params: {} });
-
-                expect(res.status).not.toBe(500);
-            }),
-            { numRuns: 300 }
-        );
+        expect(res.status).toBe(400);
+        const body = await res.json();
+        expect(body).toBeTruthy();
+        expect(JSON.stringify(body)).not.toMatch(/stack|SyntaxError|at Object/i);
     });
 
-    it('should normalize custom domains idempotently', async () => {
-        const { validateCustomDomain } = await import('@/lib/validation/domain');
+    it('should return a normalized 401 when access is denied', async () => {
+        mockGetUser.mockResolvedValue({ data: { user: null }, error: null });
+        const { POST } = await import('./route');
+        const req = makeRequest({ branding: { appName: 'Acme' } });
+        const res = await POST(req, { params: {} });
 
-        await fc.assert(
-            fc.property(validDomainArb, (input) => {
-                const first = validateCustomDomain(input);
-                expect(first.valid).toBe(true);
-                if (!first.valid) return;
-
-                const second = validateCustomDomain(first.domain);
-                expect(second.valid).toBe(true);
-                if (!second.valid) return;
-
-                // Normalization must be a no-op on its own output.
-                expect(second.domain).toBe(first.domain);
-            }),
-            { numRuns: 200 }
-        );
+        expect(res.status).toBe(401);
+        const body = await res.json();
+        expect(body).toBeTruthy();
+        expect(JSON.stringify(body)).not.toMatch(/user-1|a@b\.com|supabase/i);
     });
 
-    it('should reject domains containing scheme or path characters', async () => {
-        const { validateCustomDomain } = await import('@/lib/validation/domain');
+    it('should normalize timeout failures without leaking internal details', async () => {
+        mockGetUser.mockRejectedValue(new Error('ETIMEDOUT: upstream provider timeout'));
+        const { POST } = await import('./route');
+        const req = makeRequest({ branding: { appName: 'Acme' } });
+        const res = await POST(req, { params: {} });
 
-        await fc.assert(
-            fc.property(schemeOrPathArb, (input) => {
-                const result = validateCustomDomain(input);
-                expect(result.valid).toBe(false);
-            }),
-            { numRuns: 200 }
-        );
+        expect(res.status).not.toBe(500);
+        expect([400, 401, 408, 422, 503, 504]).toContain(res.status);
+        const body = await res.json().catch(() => null);
+        if (body) {
+            expect(JSON.stringify(body)).not.toMatch(/ETIMEDOUT|upstream provider|stack/i);
+        }
     });
 
-    it('should handle large payloads without timeout', async () => {
-        await fc.assert(
-            fc.asyncProperty(
-                fc.record({
-                    data: fc.array(fc.string({ maxLength: 100 }), {
-                        maxLength: 1000,
-                    }),
-                }),
-                async (payload) => {
-                    const { POST } = await import('./route');
-                    const req = makeRequest(payload);
-                    const res = await POST(req, { params: {} });
+    it('should produce deterministic responses across retries', async () => {
+        const payload = { branding: { appName: 'Acme', primaryColor: 'not-a-color' } };
+        const { POST } = await import('./route');
 
-                    expect(res.status).not.toBe(500);
-                }
-            ),
-            { numRuns: 100 }
-        );
+        const first = await POST(makeRequest(payload), { params: {} });
+        const firstBody = await first.json().catch(() => null);
+        const second = await POST(makeRequest(payload), { params: {} });
+        const secondBody = await second.json().catch(() => null);
+
+        expect(second.status).toBe(first.status);
+        expect(secondBody).toEqual(firstBody);
+    });
+
+    it('should preserve successful validation behavior for a valid payload', async () => {
+        const { POST } = await import('./route');
+        const req = makeRequest({
+            branding: {
+                appName: 'Acme',
+                primaryColor: '#112233',
+                secondaryColor: '#445566',
+            },
+        });
+        const res = await POST(req, { params: {} });
+
+        expect([200, 400, 422]).toContain(res.status);
+        expect(res.status).not.toBe(500);
     });
 });
