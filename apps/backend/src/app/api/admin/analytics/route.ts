@@ -15,8 +15,34 @@ import { createClient } from '@/lib/supabase/server';
 export const GET = withRole('admin', async (req: NextRequest) => {
     const { searchParams } = req.nextUrl;
     const metricType = searchParams.get('metricType') ?? undefined;
-    const startDate = searchParams.get('startDate') ?? undefined;
-    const endDate = searchParams.get('endDate') ?? undefined;
+    const startDateRaw = searchParams.get('startDate') ?? undefined;
+    const endDateRaw = searchParams.get('endDate') ?? undefined;
+
+    const parseDate = (value: string | undefined): Date | null | 'invalid' => {
+        if (value === undefined) return null;
+        const trimmed = value.trim();
+        if (!trimmed) return 'invalid';
+        const parsed = new Date(trimmed);
+        if (Number.isNaN(parsed.getTime())) return 'invalid';
+        return parsed;
+    };
+
+    const startDate = parseDate(startDateRaw);
+    const endDate = parseDate(endDateRaw);
+
+    if (startDate === 'invalid' || endDate === 'invalid') {
+        return NextResponse.json(
+            { error: 'Invalid date parameter. Expected ISO 8601 date.' },
+            { status: 400 }
+        );
+    }
+
+    if (startDate && endDate && startDate.getTime() > endDate.getTime()) {
+        return NextResponse.json(
+            { error: 'startDate must be before or equal to endDate.' },
+            { status: 400 }
+        );
+    }
 
     const supabase = createClient();
 
@@ -25,14 +51,14 @@ export const GET = withRole('admin', async (req: NextRequest) => {
         .select('metric_type, metric_value, recorded_at, deployment_id');
 
     if (metricType) query = query.eq('metric_type', metricType);
-    if (startDate) query = query.gte('recorded_at', new Date(startDate).toISOString());
-    if (endDate) query = query.lte('recorded_at', new Date(endDate).toISOString());
+    if (startDate) query = query.gte('recorded_at', startDate.toISOString());
+    if (endDate) query = query.lte('recorded_at', endDate.toISOString());
 
     const { data, error } = await query.order('recorded_at', { ascending: false }).limit(1000);
 
     if (error) {
         return NextResponse.json(
-            { error: 'Failed to fetch analytics', detail: error.message },
+            { error: 'Failed to fetch analytics' },
             { status: 500 }
         );
     }

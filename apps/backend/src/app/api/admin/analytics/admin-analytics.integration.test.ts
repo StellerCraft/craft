@@ -227,15 +227,12 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
             expect(queryChain.eq).toHaveBeenCalledWith('metric_type', metricType);
             expect(queryChain.gte).toHaveBeenCalledWith(
                 'recorded_at',
-                new Date(startDate).toISOString()
+                startDate
             );
-            expect(queryChain.lte).toHaveBeenCalledWith(
-                'recorded_at',
-                new Date(endDate).toISOString()
-            );
+            expect(queryChain.lte).toHaveBeenCalledWith('recorded_at', endDate);
         });
 
-        it('returns empty aggregates and zero total when no rows are found', async () => {
+        it('returns empty aggregates and rows when no analytics data exists', async () => {
             mockGetUser.mockResolvedValue({
                 data: {
                     user: {
@@ -253,15 +250,14 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
             const res = await GET(req, routeContext);
 
             expect(res.status).toBe(200);
-            const json = await res.json();
-            expect(json).toEqual({
+            expect(await res.json()).toEqual({
                 total: 0,
                 aggregates: {},
                 rows: [],
             });
         });
 
-        it('returns 500 when database query encounters an error', async () => {
+        it('returns 400 for malformed startDate', async () => {
             mockGetUser.mockResolvedValue({
                 data: {
                     user: {
@@ -272,7 +268,72 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
                 error: null,
             });
 
-            const queryChain = createQueryChain(null, { message: 'Database connection failure' });
+            const req = makeRequest(
+                'http://localhost/api/admin/analytics?startDate=not-a-date'
+            );
+            const res = await GET(req, routeContext);
+
+            expect(res.status).toBe(400);
+            expect(mockFrom).not.toHaveBeenCalled();
+        });
+
+        it('returns 400 for malformed endDate', async () => {
+            mockGetUser.mockResolvedValue({
+                data: {
+                    user: {
+                        id: 'admin-user-1',
+                        user_metadata: { role: 'admin' },
+                    },
+                },
+                error: null,
+            });
+
+            const req = makeRequest(
+                'http://localhost/api/admin/analytics?endDate=not-a-date'
+            );
+            const res = await GET(req, routeContext);
+
+            expect(res.status).toBe(400);
+            expect(mockFrom).not.toHaveBeenCalled();
+        });
+
+        it('returns 400 when startDate is after endDate', async () => {
+            mockGetUser.mockResolvedValue({
+                data: {
+                    user: {
+                        id: 'admin-user-1',
+                        user_metadata: { role: 'admin' },
+                    },
+                },
+                error: null,
+            });
+
+            const startDate = '2026-08-15T00:00:00.000Z';
+            const endDate = '2026-08-01T00:00:00.000Z';
+
+            const req = makeRequest(
+                `http://localhost/api/admin/analytics?startDate=${encodeURIComponent(
+                    startDate
+                )}&endDate=${encodeURIComponent(endDate)}`
+            );
+            const res = await GET(req, routeContext);
+
+            expect(res.status).toBe(400);
+            expect(mockFrom).not.toHaveBeenCalled();
+        });
+
+        it('returns 500 when the analytics query fails', async () => {
+            mockGetUser.mockResolvedValue({
+                data: {
+                    user: {
+                        id: 'admin-user-1',
+                        user_metadata: { role: 'admin' },
+                    },
+                },
+                error: null,
+            });
+
+            const queryChain = createQueryChain(null, new Error('db failure'));
             mockFrom.mockReturnValue(queryChain);
 
             const req = makeRequest();
@@ -280,10 +341,7 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
 
             expect(res.status).toBe(500);
             const json = await res.json();
-            expect(json).toEqual({
-                error: 'Failed to fetch analytics',
-                detail: 'Database connection failure',
-            });
+            expect(json).toEqual({ error: 'Failed to fetch analytics' });
         });
     });
 });

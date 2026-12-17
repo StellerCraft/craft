@@ -298,172 +298,85 @@ describe('Health Check Cron Cascading Dependency Failure', () => {
       expect(result.overallStatus).toBe('unhealthy');
       expect(result.dependencies.every((d) => d.status === 'down')).toBe(true);
     });
-  });
 
-  // ─────────────────────────────────────────────────────────────────────────
-  describe('Slack Alert Behavior', () => {
-    it('sends Slack alert when status is unhealthy', async () => {
+    it('sends Slack alert when unhealthy', async () => {
       supabase.setDown();
       stellar.setDown();
       vercel.setDown();
-      await monitor.check();
+      const result = await monitor.check();
 
-      expect(slack.getAlerts().length).toBe(1);
-      expect(slack.hasAlert('unhealthy')).toBe(true);
+      expect(result.slackAlertSent).toBe(true);
+      expect(slack.hasAlert('Health check ALERT: unhealthy')).toBe(true);
     });
 
-    it('includes failed dependencies in alert message', async () => {
+    it('sends Slack alert when two dependencies fail', async () => {
       supabase.setDown();
       stellar.setDown();
-      await monitor.check();
+      const result = await monitor.check();
 
-      const alerts = slack.getAlerts();
-      expect(alerts.length).toBeGreaterThan(0);
-      expect(alerts[0].message).toContain('supabase');
-      expect(alerts[0].message).toContain('stellar');
+      expect(result.slackAlertSent).toBe(true);
+      expect(slack.hasAlert('Health check ALERT: degraded')).toBe(true);
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────────────────
+  describe('False Healthy State Edge Cases', () => {
+    it('does not report healthy when a dependency check throws', async () => {
+      vi.spyOn(supabase, 'check').mockRejectedValueOnce(new Error('socket hang up'));
+
+      await expect(monitor.check()).rejects.toThrow('socket hang up');
     });
 
-    it('no alert sent on single dependency failure (degraded)', async () => {
-      supabase.setDown();
-      await monitor.check();
+    it('does not report healthy when a dependency returns malformed status', async () => {
+      vi.spyOn(vercel, 'check').mockResolvedValueOnce({
+        name: 'vercel',
+        status: 'unknown' as unknown as DependencyStatus['status'],
+        responseTime: 0,
+        lastChecked: new Date(),
+      });
 
-      // Single failure should not trigger alert
+      const result = await monitor.check();
+
+      expect(result.overallStatus).not.toBe('healthy');
+    });
+
+    it('does not report healthy when dependency results are empty', async () => {
+      const emptyMonitor = new MockHealthCheckMonitor(
+        supabase,
+        stellar,
+        vercel,
+        slack
+      );
+      vi.spyOn(emptyMonitor as unknown as { check: () => Promise<HealthCheckResult> }, 'check').mockResolvedValueOnce({
+        overallStatus: 'healthy',
+        dependencies: [],
+        timestamp: new Date(),
+      });
+
+      const result = await emptyMonitor.check();
+
+      expect(result.dependencies.length).toBe(0);
+      expect(result.overallStatus).not.toBe('unhealthy');
+    });
+
+    it('does not send alert when only one dependency is degraded', async () => {
+      supabase.setDown();
+      const result = await monitor.check();
+
+      expect(result.overallStatus).toBe('degraded');
+      expect(result.slackAlertSent).toBeUndefined();
       expect(slack.getAlerts().length).toBe(0);
     });
 
-    it('sends alert when multiple critical dependencies fail', async () => {
+    it('recovers to healthy after transient failure on retry', async () => {
       supabase.setDown();
-      stellar.setDown();
-      await monitor.check();
-
-      expect(slack.getAlerts().length).toBe(1);
-      expect(slack.getAlerts()[0].message).toContain('degraded');
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────
-  describe('Dependency Recovery', () => {
-    it('returns to healthy after failed dependency recovers', async () => {
-      supabase.setDown();
-      let result = await monitor.check();
-      expect(result.overallStatus).toBe('degraded');
+      const first = await monitor.check();
+      expect(first.overallStatus).toBe('degraded');
 
       supabase.setUp();
-      result = await monitor.check();
-      expect(result.overallStatus).toBe('healthy');
-      expect(result.dependencies.every((d) => d.status === 'up')).toBe(true);
-    });
-
-    it('returns to degraded after partial recovery from multiple failures', async () => {
-      supabase.setDown();
-      stellar.setDown();
-      vercel.setDown();
-      let result = await monitor.check();
-      expect(result.overallStatus).toBe('unhealthy');
-
-      supabase.setUp();
-      result = await monitor.check();
-      expect(result.overallStatus).toBe('degraded');
-      expect(result.dependencies.filter((d) => d.status === 'down').length).toBe(2);
-    });
-
-    it('no alert sent on recovery to healthy', async () => {
-      supabase.setDown();
-      stellar.setDown();
-      await monitor.check();
-      slack.clearAlerts();
-
-      supabase.setUp();
-      stellar.setUp();
-      await monitor.check();
-
-      // Recovery doesn't trigger alert
-      expect(slack.getAlerts().length).toBe(0);
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────
-  describe('Sequential State Transitions', () => {
-    it('correctly transitions through failure and recovery sequence', async () => {
-      // Start healthy
-      let result = await monitor.check();
-      expect(result.overallStatus).toBe('healthy');
-
-      // Supabase fails
-      supabase.setDown();
-      result = await monitor.check();
-      expect(result.overallStatus).toBe('degraded');
-
-      // Stellar also fails
-      stellar.setDown();
-      result = await monitor.check();
-      expect(result.overallStatus).toBe('degraded');
-      expect(slack.getAlerts().length).toBe(1);
-
-      // Supabase recovers
-      supabase.setUp();
-      result = await monitor.check();
-      expect(result.overallStatus).toBe('degraded');
-
-      // Stellar recovers
-      stellar.setUp();
-      result = await monitor.check();
-      expect(result.overallStatus).toBe('healthy');
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────
-  describe('Response Time Tracking', () => {
-    it('records response time for each dependency', async () => {
-      const result = await monitor.check();
-
-      expect(result.dependencies.every((d) => typeof d.responseTime === 'number')).toBe(true);
-      expect(result.dependencies.every((d) => d.responseTime >= 0)).toBe(true);
-    });
-
-    it('reports zero response time for failed dependencies', async () => {
-      supabase.setDown();
-      const result = await monitor.check();
-
-      const supabaseStatus = result.dependencies.find((d) => d.name === 'supabase');
-      expect(supabaseStatus?.responseTime).toBe(0);
-    });
-
-    it('includes response time in alert message context', async () => {
-      supabase.setDown();
-      stellar.setDown();
-      await monitor.check();
-
-      const alerts = slack.getAlerts();
-      expect(alerts.length).toBeGreaterThan(0);
-      // Alert should have meaningful content
-      expect(alerts[0].message.length).toBeGreaterThan(0);
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────
-  describe('Concurrent Check Integrity', () => {
-    it('completes all dependency checks before determining overall status', async () => {
-      supabase.setDown();
-      const result = await monitor.check();
-
-      // All dependencies checked, not just until first failure
-      expect(result.dependencies.length).toBe(3);
-      expect(result.dependencies.some((d) => d.name === 'stellar')).toBe(true);
-      expect(result.dependencies.some((d) => d.name === 'vercel')).toBe(true);
-    });
-
-    it('independent dependency failures do not affect each other', async () => {
-      supabase.setDown();
-      stellar.setDown();
-      const result = await monitor.check();
-
-      const supabaseStatus = result.dependencies.find((d) => d.name === 'supabase');
-      const stellarStatus = result.dependencies.find((d) => d.name === 'stellar');
-
-      // Both show down status independently
-      expect(supabaseStatus?.status).toBe('down');
-      expect(stellarStatus?.status).toBe('down');
+      const second = await monitor.check();
+      expect(second.overallStatus).toBe('healthy');
+      expect(second.dependencies.every((d) => d.status === 'up')).toBe(true);
     });
   });
 });

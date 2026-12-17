@@ -16,6 +16,23 @@ import { logger } from '@/lib/api/logger';
 // Override with HEALTH_CHECK_BUDGET_MS (used by tests and by platform-specific configs).
 const HEALTH_CHECK_PAGE_SIZE = 50;
 const JOB_NAME = 'cron/health-check';
+const DEFAULT_BUDGET_MS = 60000;
+
+function resolveBudgetMs(): number {
+    const raw = process.env.HEALTH_CHECK_BUDGET_MS;
+    if (raw === undefined || raw === '') {
+        return DEFAULT_BUDGET_MS;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+        logger.warn('Invalid HEALTH_CHECK_BUDGET_MS; falling back to default', {
+            job: JOB_NAME,
+            budgetMs: DEFAULT_BUDGET_MS,
+        });
+        return DEFAULT_BUDGET_MS;
+    }
+    return Math.floor(parsed);
+}
 
 async function handleHealthCheck(req: NextRequest) {
     try {
@@ -23,10 +40,7 @@ async function handleHealthCheck(req: NextRequest) {
             job: JOB_NAME,
         });
         const startedAt = Date.now();
-        const HEALTH_CHECK_BUDGET_MS = parseInt(
-            process.env.HEALTH_CHECK_BUDGET_MS || '60000',
-            10
-        );
+        const HEALTH_CHECK_BUDGET_MS = resolveBudgetMs();
 
         // Resume from the last persisted cursor so a previously truncated run continues
         // where it left off instead of restarting from the top.
@@ -36,6 +50,8 @@ async function handleHealthCheck(req: NextRequest) {
             isHealthy: boolean;
             responseTime: number;
         }> = [];
+        let budgetExceeded = false;
+        let completed = false;
 
         do {
             const page = await healthMonitorService.checkAllDeploymentsPaged({
@@ -49,6 +65,7 @@ async function handleHealthCheck(req: NextRequest) {
             await healthMonitorService.saveCheckpoint(cursor);
 
             if (Date.now() - startedAt > HEALTH_CHECK_BUDGET_MS) {
+                budgetExceeded = true;
                 logger.warn(
                     'Health-check budget exceeded; resuming from cursor on next invocation',
                     {
@@ -61,16 +78,24 @@ async function handleHealthCheck(req: NextRequest) {
             }
         } while (cursor);
 
+        completed = !budgetExceeded && !cursor;
+
         const unhealthyCount = allResults.filter((r) => !r.isHealthy).length;
 
         logger.info('Health check complete', {
             job: JOB_NAME,
             totalChecked: allResults.length,
             unhealthyCount,
+            completed,
         });
 
+        // A truncated sweep must not report a fully healthy state: surface the
+        // partial status so callers/monitors do not treat an incomplete run as
+        // a clean bill of health.
         return NextResponse.json({
             success: true,
+            completed,
+            partial: !completed,
             totalChecked: allResults.length,
             unhealthyCount,
             results: allResults,
@@ -82,7 +107,7 @@ async function handleHealthCheck(req: NextRequest) {
             error: error?.message || String(error),
         });
         return NextResponse.json(
-            { error: error.message || 'Health check failed' },
+            { error: error?.message || 'Health check failed' },
             { status: 500 }
         );
     }
