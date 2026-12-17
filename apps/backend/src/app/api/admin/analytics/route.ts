@@ -15,8 +15,31 @@ import { createClient } from '@/lib/supabase/server';
 export const GET = withRole('admin', async (req: NextRequest) => {
     const { searchParams } = req.nextUrl;
     const metricType = searchParams.get('metricType') ?? undefined;
-    const startDate = searchParams.get('startDate') ?? undefined;
-    const endDate = searchParams.get('endDate') ?? undefined;
+    const startDateRaw = searchParams.get('startDate');
+    const endDateRaw = searchParams.get('endDate');
+
+    const parseDate = (value: string | null): Date | null | 'invalid' => {
+        if (value === null || value.trim() === '') return null;
+        const parsed = new Date(value);
+        return Number.isNaN(parsed.getTime()) ? 'invalid' : parsed;
+    };
+
+    const startDate = parseDate(startDateRaw);
+    const endDate = parseDate(endDateRaw);
+
+    if (startDate === 'invalid' || endDate === 'invalid') {
+        return NextResponse.json(
+            { error: 'Invalid date parameter. Expected ISO 8601 format.' },
+            { status: 400 }
+        );
+    }
+
+    if (startDate && endDate && startDate.getTime() > endDate.getTime()) {
+        return NextResponse.json(
+            { error: 'startDate must be before or equal to endDate.' },
+            { status: 400 }
+        );
+    }
 
     const supabase = createClient();
 
@@ -25,26 +48,56 @@ export const GET = withRole('admin', async (req: NextRequest) => {
         .select('metric_type, metric_value, recorded_at, deployment_id');
 
     if (metricType) query = query.eq('metric_type', metricType);
-    if (startDate) query = query.gte('recorded_at', new Date(startDate).toISOString());
-    if (endDate) query = query.lte('recorded_at', new Date(endDate).toISOString());
+    if (startDate) query = query.gte('recorded_at', startDate.toISOString());
+    if (endDate) query = query.lte('recorded_at', endDate.toISOString());
 
-    const { data, error } = await query.order('recorded_at', { ascending: false }).limit(1000);
+    let data: Array<{
+        metric_type: string;
+        metric_value: number;
+        recorded_at: string;
+        deployment_id: string | null;
+    }> | null = null;
+    let error: { message?: string } | null = null;
 
-    if (error) {
+    try {
+        const result = await query.order('recorded_at', { ascending: false }).limit(1000);
+        data = result.data;
+        error = result.error;
+    } catch {
         return NextResponse.json(
-            { error: 'Failed to fetch analytics', detail: error.message },
+            { error: 'Failed to fetch analytics' },
             { status: 500 }
         );
     }
 
+    if (error) {
+        return NextResponse.json(
+            { error: 'Failed to fetch analytics' },
+            { status: 500 }
+        );
+    }
+
+    const rows = data ?? [];
+
+    if (rows.length === 0) {
+        return NextResponse.json({
+            total: 0,
+            aggregates: {},
+            rows: [],
+        });
+    }
+
     const totals: Record<string, number> = {};
-    for (const row of data ?? []) {
-        totals[row.metric_type] = (totals[row.metric_type] ?? 0) + row.metric_value;
+    for (const row of rows) {
+        const value = typeof row.metric_value === 'number' && Number.isFinite(row.metric_value)
+            ? row.metric_value
+            : 0;
+        totals[row.metric_type] = (totals[row.metric_type] ?? 0) + value;
     }
 
     return NextResponse.json({
-        total: data?.length ?? 0,
+        total: rows.length,
         aggregates: totals,
-        rows: data ?? [],
+        rows,
     });
 });

@@ -7,6 +7,10 @@ import type {
     StripeEvent,
 } from '@craft/types';
 
+const PORTAL_SESSION_TIMEOUT_MS = 10_000;
+const PORTAL_SESSION_MAX_ATTEMPTS = 3;
+const PORTAL_SESSION_RETRY_BASE_DELAY_MS = 200;
+
 export class PaymentService {
     /**
      * Create a Stripe checkout session for subscription
@@ -113,6 +117,193 @@ export class PaymentService {
             currentPeriodEnd: new Date((subscription as any).current_period_end * 1000),
             cancelAtPeriodEnd: (subscription as any).cancel_at_period_end,
         };
+    }
+
+    /**
+     * Create a Stripe billing portal session for a user.
+     *
+     * Validates inputs, resolves the Stripe customer, and retries transient
+     * failures with a bounded timeout. Errors are sanitized so provider
+     * payloads and secrets are never surfaced to callers or logs.
+     */
+    async createCustomerPortalSession(
+        userId: string,
+        returnUrl?: string
+    ): Promise<{ url: string }> {
+        const normalizedUserId = typeof userId === 'string' ? userId.trim() : '';
+        if (!normalizedUserId) {
+            throw new Error('Invalid user identifier');
+        }
+
+        const normalizedReturnUrl = this.normalizeReturnUrl(returnUrl);
+
+        const supabase = createClient();
+
+        const { data: profile, error: profileError } = await supabase
+            .from('profiles')
+            .select('stripe_customer_id')
+            .eq('id', normalizedUserId)
+            .single();
+
+        if (profileError) {
+            throw new Error('Unable to load billing profile');
+        }
+
+        const customerId = profile?.stripe_customer_id;
+        if (!customerId || typeof customerId !== 'string') {
+            throw new Error('No billing account found for user');
+        }
+
+        const session = await this.withPortalRetry(() =>
+            this.withTimeout(
+                stripe.billingPortal.sessions.create({
+                    customer: customerId,
+                    return_url: normalizedReturnUrl,
+                }),
+                PORTAL_SESSION_TIMEOUT_MS
+            )
+        );
+
+        if (!session || typeof session.url !== 'string' || !session.url) {
+            throw new Error('Unable to create billing portal session');
+        }
+
+        return { url: session.url };
+    }
+
+    /**
+     * Validate and normalize the portal return URL. Falls back to the
+     * configured app URL when no override is supplied.
+     */
+    private normalizeReturnUrl(returnUrl?: string): string {
+        const fallback = `${process.env.NEXT_PUBLIC_APP_URL}/dashboard`;
+
+        if (returnUrl === undefined || returnUrl === null) {
+            return fallback;
+        }
+
+        if (typeof returnUrl !== 'string') {
+            throw new Error('Invalid return URL');
+        }
+
+        const trimmed = returnUrl.trim();
+        if (!trimmed) {
+            return fallback;
+        }
+
+        let parsed: URL;
+        try {
+            parsed = new URL(trimmed);
+        } catch {
+            throw new Error('Invalid return URL');
+        }
+
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            throw new Error('Invalid return URL');
+        }
+
+        const appUrl = process.env.NEXT_PUBLIC_APP_URL;
+        if (appUrl) {
+            try {
+                const allowed = new URL(appUrl);
+                if (parsed.origin !== allowed.origin) {
+                    throw new Error('Invalid return URL');
+                }
+            } catch (err) {
+                if (err instanceof Error && err.message === 'Invalid return URL') {
+                    throw err;
+                }
+                throw new Error('Invalid return URL');
+            }
+        }
+
+        return parsed.toString();
+    }
+
+    /**
+     * Reject a promise if it does not settle within the given timeout.
+     */
+    private withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                reject(new Error('Billing provider request timed out'));
+            }, timeoutMs);
+
+            promise.then(
+                (value) => {
+                    clearTimeout(timer);
+                    resolve(value);
+                },
+                (error) => {
+                    clearTimeout(timer);
+                    reject(error);
+                }
+            );
+        });
+    }
+
+    /**
+     * Retry transient provider failures with exponential backoff.
+     */
+    private async withPortalRetry<T>(operation: () => Promise<T>): Promise<T> {
+        let lastError: unknown;
+
+        for (let attempt = 1; attempt <= PORTAL_SESSION_MAX_ATTEMPTS; attempt++) {
+            try {
+                return await operation();
+            } catch (error) {
+                lastError = error;
+
+                if (!this.isRetryablePortalError(error) || attempt === PORTAL_SESSION_MAX_ATTEMPTS) {
+                    break;
+                }
+
+                const delay = PORTAL_SESSION_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
+                await new Promise((resolve) => setTimeout(resolve, delay));
+            }
+        }
+
+        throw this.sanitizePortalError(lastError);
+    }
+
+    private isRetryablePortalError(error: unknown): boolean {
+        if (!error || typeof error !== 'object') {
+            return false;
+        }
+
+        const candidate = error as { statusCode?: number; code?: string; type?: string; message?: string };
+
+        if (candidate.code === 'ETIMEDOUT' || candidate.code === 'ECONNRESET') {
+            return true;
+        }
+
+        if (typeof candidate.statusCode === 'number') {
+            return candidate.statusCode === 429 || candidate.statusCode >= 500;
+        }
+
+        if (typeof candidate.message === 'string' && /timed out/i.test(candidate.message)) {
+            return true;
+        }
+
+        return false;
+    }
+
+    private sanitizePortalError(error: unknown): Error {
+        if (error instanceof Error && /timed out/i.test(error.message)) {
+            return new Error('Billing provider request timed out');
+        }
+
+        const candidate = (error ?? {}) as { statusCode?: number };
+
+        if (typeof candidate.statusCode === 'number' && candidate.statusCode >= 500) {
+            return new Error('Billing provider is temporarily unavailable');
+        }
+
+        if (candidate.statusCode === 429) {
+            return new Error('Too many billing requests, please try again later');
+        }
+
+        return new Error('Unable to create billing portal session');
     }
 
     /**

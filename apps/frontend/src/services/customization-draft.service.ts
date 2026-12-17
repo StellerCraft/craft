@@ -1,6 +1,15 @@
 import { createClient } from '@/lib/supabase/server';
 import type { CustomizationConfig } from '@craft/types';
 
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const VALID_NETWORKS = ['mainnet', 'testnet', 'futurenet'] as const;
+const FEATURE_KEYS = [
+    'enableCharts',
+    'enableTransactionHistory',
+    'enableAnalytics',
+    'enableNotifications',
+] as const;
+
 const DEFAULT_CONFIG: CustomizationConfig = {
     branding: {
         appName: '',
@@ -20,17 +29,137 @@ const DEFAULT_CONFIG: CustomizationConfig = {
     },
 };
 
+function asRecord(value: unknown): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : {};
+}
+
+function asString(value: unknown, fallback: string): string {
+    return typeof value === 'string' ? value : fallback;
+}
+
+function asColor(value: unknown, fallback: string): string {
+    return typeof value === 'string' && HEX_COLOR_RE.test(value.trim())
+        ? value.trim().toLowerCase()
+        : fallback;
+}
+
+function asBoolean(value: unknown, fallback: boolean): boolean {
+    return typeof value === 'boolean' ? value : fallback;
+}
+
 /**
  * Deep-merge persisted JSONB with defaults so partial/stale drafts are always
  * safe to hand to the UI without crashing on missing fields.
+ *
+ * The output is canonical: keys are emitted in a fixed order and values are
+ * coerced/validated, so the UI can compare a live config against the persisted
+ * snapshot to detect unsaved changes deterministically.
  */
 export function normalizeDraftConfig(raw: unknown): CustomizationConfig {
-    const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
+    const src = asRecord(raw);
+    const branding = asRecord(src.branding);
+    const features = asRecord(src.features);
+    const stellar = asRecord(src.stellar);
+
+    const network = asString(stellar.network, DEFAULT_CONFIG.stellar.network);
+    const validNetwork = (VALID_NETWORKS as readonly string[]).includes(network)
+        ? (network as CustomizationConfig['stellar']['network'])
+        : DEFAULT_CONFIG.stellar.network;
+
+    const normalizedFeatures = {} as CustomizationConfig['features'];
+    for (const key of FEATURE_KEYS) {
+        (normalizedFeatures as Record<string, boolean>)[key] = asBoolean(
+            features[key],
+            DEFAULT_CONFIG.features[key]
+        );
+    }
+
     return {
-        branding: { ...DEFAULT_CONFIG.branding, ...(src.branding ?? {}) },
-        features: { ...DEFAULT_CONFIG.features, ...(src.features ?? {}) },
-        stellar: { ...DEFAULT_CONFIG.stellar, ...(src.stellar ?? {}) },
+        branding: {
+            appName: asString(branding.appName, DEFAULT_CONFIG.branding.appName),
+            primaryColor: asColor(
+                branding.primaryColor,
+                DEFAULT_CONFIG.branding.primaryColor
+            ),
+            secondaryColor: asColor(
+                branding.secondaryColor,
+                DEFAULT_CONFIG.branding.secondaryColor
+            ),
+            fontFamily: asString(
+                branding.fontFamily,
+                DEFAULT_CONFIG.branding.fontFamily
+            ),
+        },
+        features: normalizedFeatures,
+        stellar: {
+            network: validNetwork,
+            horizonUrl: asString(
+                stellar.horizonUrl,
+                DEFAULT_CONFIG.stellar.horizonUrl
+            ),
+        },
     };
+}
+
+/**
+ * Validate a config shape before persisting. Throws on malformed input so
+ * callers get a deterministic error instead of writing corrupt JSONB.
+ */
+export function validateDraftConfig(config: unknown): CustomizationConfig {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+        throw new Error('Invalid customization config: expected an object');
+    }
+
+    const src = config as Record<string, unknown>;
+    const branding = src.branding;
+    const features = src.features;
+    const stellar = src.stellar;
+
+    if (!branding || typeof branding !== 'object' || Array.isArray(branding)) {
+        throw new Error('Invalid customization config: missing branding');
+    }
+    if (!features || typeof features !== 'object' || Array.isArray(features)) {
+        throw new Error('Invalid customization config: missing features');
+    }
+    if (!stellar || typeof stellar !== 'object' || Array.isArray(stellar)) {
+        throw new Error('Invalid customization config: missing stellar');
+    }
+
+    const b = branding as Record<string, unknown>;
+    if (typeof b.appName !== 'string') {
+        throw new Error('Invalid customization config: branding.appName must be a string');
+    }
+    if (typeof b.primaryColor !== 'string' || !HEX_COLOR_RE.test(b.primaryColor.trim())) {
+        throw new Error('Invalid customization config: branding.primaryColor must be a hex color');
+    }
+    if (typeof b.secondaryColor !== 'string' || !HEX_COLOR_RE.test(b.secondaryColor.trim())) {
+        throw new Error('Invalid customization config: branding.secondaryColor must be a hex color');
+    }
+    if (typeof b.fontFamily !== 'string') {
+        throw new Error('Invalid customization config: branding.fontFamily must be a string');
+    }
+
+    const f = features as Record<string, unknown>;
+    for (const key of FEATURE_KEYS) {
+        if (typeof f[key] !== 'boolean') {
+            throw new Error(`Invalid customization config: features.${key} must be a boolean`);
+        }
+    }
+
+    const s = stellar as Record<string, unknown>;
+    if (
+        typeof s.network !== 'string' ||
+        !(VALID_NETWORKS as readonly string[]).includes(s.network)
+    ) {
+        throw new Error('Invalid customization config: stellar.network is not supported');
+    }
+    if (typeof s.horizonUrl !== 'string' || s.horizonUrl.trim().length === 0) {
+        throw new Error('Invalid customization config: stellar.horizonUrl must be a non-empty string');
+    }
+
+    return normalizeDraftConfig(config);
 }
 
 export interface CustomizationDraft {
@@ -52,6 +181,7 @@ export class CustomizationDraftService {
         templateId: string,
         config: CustomizationConfig
     ): Promise<CustomizationDraft> {
+        const normalizedConfig = validateDraftConfig(config);
         const supabase = createClient();
 
         // Verify the template exists and is active
@@ -72,7 +202,7 @@ export class CustomizationDraftService {
                 {
                     user_id: userId,
                     template_id: templateId,
-                    customization_config: config as any,
+                    customization_config: normalizedConfig as any,
                     updated_at: new Date().toISOString(),
                 },
                 { onConflict: 'user_id,template_id' }
