@@ -10,20 +10,64 @@ interface ErrorReportFormProps {
   onSubmit?: (message: string) => Promise<void> | void;
 }
 
+const MAX_DESCRIPTION_LENGTH = 2000;
+const MIN_DESCRIPTION_LENGTH = 10;
+
+type FieldErrors = { description?: string };
+
+function normalizeDescription(value: string): string {
+  return value.replace(/\r\n/g, '\n').trim();
+}
+
+function validateDescription(value: string): FieldErrors {
+  const normalized = normalizeDescription(value);
+  if (normalized.length === 0) {
+    return { description: 'Please describe what went wrong.' };
+  }
+  if (normalized.length < MIN_DESCRIPTION_LENGTH) {
+    return { description: `Description must be at least ${MIN_DESCRIPTION_LENGTH} characters.` };
+  }
+  if (normalized.length > MAX_DESCRIPTION_LENGTH) {
+    return { description: `Description must be ${MAX_DESCRIPTION_LENGTH} characters or fewer.` };
+  }
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(normalized)) {
+    return { description: 'Description contains unsupported characters.' };
+  }
+  return {};
+}
+
+function describeSubmitError(err: unknown): string {
+  const fallback = 'Failed to submit error report. Please try again.';
+  if (!err) return fallback;
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const message = raw.toLowerCase();
+  if (message.includes('timeout') || message.includes('timed out')) {
+    return 'The request timed out. Please check your connection and try again.';
+  }
+  if (message.includes('denied') || message.includes('forbidden') || message.includes('unauthorized') || message.includes('403') || message.includes('401')) {
+    return 'You do not have permission to submit this report.';
+  }
+  return raw || fallback;
+}
+
 export function ErrorReportForm({ isOpen, onClose, context, onSubmit }: ErrorReportFormProps) {
   const [description, setDescription] = useState('');
   const [status, setStatus] = useState<'idle' | 'submitting' | 'success' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [confirmClose, setConfirmClose] = useState(false);
   const { submitReport } = useErrorReport();
   const backdropRef = useRef<HTMLDivElement>(null);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (!isOpen) {
       setDescription('');
       setStatus('idle');
       setErrorMessage(null);
+      setFieldErrors({});
       setConfirmClose(false);
+      submittingRef.current = false;
     }
   }, [isOpen]);
 
@@ -42,22 +86,33 @@ export function ErrorReportForm({ isOpen, onClose, context, onSubmit }: ErrorRep
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (status === 'submitting') return;
-    if (description.trim().length === 0) return;
+    if (submittingRef.current || status === 'submitting') return;
+    const normalized = normalizeDescription(description);
+    const errors = validateDescription(normalized);
+    setFieldErrors(errors);
+    if (Object.keys(errors).length > 0) {
+      setStatus('idle');
+      setErrorMessage(null);
+      return;
+    }
+    submittingRef.current = true;
     setStatus('submitting');
     setErrorMessage(null);
     try {
       if (onSubmit) {
-        await onSubmit(description);
+        await onSubmit(normalized);
       } else {
-        await submitReport({ description, context });
+        await submitReport({ description: normalized, context });
       }
       setStatus('success');
       setDescription('');
+      setFieldErrors({});
       onClose();
     } catch (err) {
       setStatus('error');
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to submit error report');
+      setErrorMessage(describeSubmitError(err));
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -106,12 +161,27 @@ export function ErrorReportForm({ isOpen, onClose, context, onSubmit }: ErrorRep
               onChange={(e) => {
                 setDescription(e.target.value);
                 setConfirmClose(false);
+                if (fieldErrors.description) {
+                  setFieldErrors((prev) => ({ ...prev, description: undefined }));
+                }
+                if (status === 'error') {
+                  setStatus('idle');
+                  setErrorMessage(null);
+                }
               }}
               disabled={status === 'submitting'}
               rows={5}
+              maxLength={MAX_DESCRIPTION_LENGTH}
+              aria-invalid={fieldErrors.description ? true : undefined}
+              aria-describedby={fieldErrors.description ? 'error-description-error' : undefined}
               className="w-full rounded-md border border-gray-300 p-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:bg-gray-50"
               placeholder="Describe what went wrong..."
             />
+            {fieldErrors.description && (
+              <p id="error-description-error" role="alert" className="mt-1 text-sm text-red-600">
+                {fieldErrors.description}
+              </p>
+            )}
           </div>
 
           {confirmClose && (
@@ -132,6 +202,12 @@ export function ErrorReportForm({ isOpen, onClose, context, onSubmit }: ErrorRep
             </p>
           )}
 
+          {status === 'error' && (
+            <p className="text-sm text-gray-600">
+              Your text has been kept. You can retry submitting it.
+            </p>
+          )}
+
           <div className="flex justify-end gap-2">
             <button
               type="button"
@@ -143,13 +219,18 @@ export function ErrorReportForm({ isOpen, onClose, context, onSubmit }: ErrorRep
             </button>
             <button
               type="submit"
-              disabled={status === 'submitting' || description.trim().length === 0}
+              disabled={status === 'submitting' || normalizeDescription(description).length === 0}
               className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {status === 'submitting' ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
                   Submitting...
+                </>
+              ) : status === 'error' ? (
+                <>
+                  <Send className="h-4 w-4" />
+                  Retry
                 </>
               ) : (
                 <>

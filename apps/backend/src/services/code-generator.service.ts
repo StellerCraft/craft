@@ -56,30 +56,83 @@ export type TemplateFamilyId =
     | 'payment-gateway'
     | 'asset-issuance';
 
+// ── Cancellation ──────────────────────────────────────────────────────────────
+
+/**
+ * Typed error thrown when a generation run is cancelled via an AbortSignal.
+ * Callers can distinguish cancellation from genuine generation failures by
+ * checking `err instanceof GenerationAbortedError` (or `err.name === 'AbortError'`).
+ */
+export class GenerationAbortedError extends Error {
+    readonly code = 'GENERATION_ABORTED' as const;
+
+    constructor(message = 'Code generation was cancelled') {
+        super(message);
+        this.name = 'AbortError';
+    }
+}
+
+export interface GenerateOptions {
+    /** Optional signal used to cancel an in-flight generation run. */
+    signal?: AbortSignal;
+}
+
 // ── Generator ─────────────────────────────────────────────────────────────────
 
 export class CodeGeneratorService {
     /**
      * Generate all files for a given template + customization.
      * Returns a GenerationResult with the full file tree.
+     *
+     * Cancellation: pass `options.signal` to abort a run. The signal is checked
+     * before and after every generation step; when aborted, a
+     * `GenerationAbortedError` is thrown and any partial work is discarded so
+     * that a subsequent retry starts from a clean state.
      */
-    generate(request: GenerationRequest & { templateFamily: TemplateFamilyId }): GenerationResult {
+    generate(
+        request: GenerationRequest & { templateFamily: TemplateFamilyId },
+        options: GenerateOptions = {}
+    ): GenerationResult {
         const { templateFamily, customization } = request;
+        const { signal } = options;
+
+        // Fail fast if the caller already cancelled before we start.
+        this.throwIfAborted(signal);
+
+        // Collect into a local array only; nothing is retained on the instance,
+        // so an abort mid-flight leaves no partial state behind.
+        const files: GeneratedFile[] = [];
 
         try {
-            // Always include these files for every template family
-            const baseFiles: GeneratedFile[] = [
-                this.generateConfigFile(templateFamily, customization),
-                this.generateEnvFile(templateFamily, customization),
-                this.generateEnvExample(templateFamily, customization),
-                this.generatePackageJson(templateFamily, customization),
-                this.generateFeatureFlagsFile(templateFamily, customization),
+            const steps: Array<() => GeneratedFile> = [
+                () => this.generateConfigFile(templateFamily, customization),
+                () => this.generateEnvFile(templateFamily, customization),
+                () => this.generateEnvExample(templateFamily, customization),
+                () => this.generatePackageJson(templateFamily, customization),
+                () => this.generateFeatureFlagsFile(templateFamily, customization),
             ];
+
+            for (const step of steps) {
+                this.throwIfAborted(signal);
+                files.push(step());
+                this.throwIfAborted(signal);
+            }
+
             // Add family-specific files
+            this.throwIfAborted(signal);
             const familyFiles = this.generateFamilySpecificFiles(templateFamily, customization);
-            const files = [...baseFiles, ...familyFiles];
+            this.throwIfAborted(signal);
+            files.push(...familyFiles);
+
             return { success: true, generatedFiles: files, errors: [] };
         } catch (err: any) {
+            // Cancellation must propagate as a typed abort error rather than
+            // being swallowed into a generic failure result.
+            if (err instanceof GenerationAbortedError || err?.name === 'AbortError') {
+                throw err instanceof GenerationAbortedError
+                    ? err
+                    : new GenerationAbortedError(err?.message);
+            }
             return {
                 success: false,
                 generatedFiles: [],
@@ -87,6 +140,13 @@ export class CodeGeneratorService {
             };
         }
     }
+
+    private throwIfAborted(signal?: AbortSignal): void {
+        if (signal?.aborted) {
+            throw new GenerationAbortedError();
+        }
+    }
+=======
 
     // ── Config file ───────────────────────────────────────────────────────────
 

@@ -26,6 +26,321 @@ import type { GeneratedFile, GenerationResult, GenerationRequest } from '@craft/
 import { renderEnvLocal, renderEnvExample, buildVercelEnvVars } from '@/lib/env/env-template-generator';
 export { renderEnvLocal, renderEnvExample, buildVercelEnvVars };
 
+// ── Onboarding validation ─────────────────────────────────────────────────────
+
+export type ValidationErrorCode =
+    | 'EMPTY_INPUT'
+    | 'MALFORMED_INPUT'
+    | 'INVALID_TEMPLATE'
+    | 'INVALID_OUTPUT_PATH'
+    | 'DENIED'
+    | 'TIMEOUT';
+
+export interface ValidationError {
+    field: string;
+    code: ValidationErrorCode;
+    message: string;
+}
+
+export interface OnboardingValidationResult {
+    valid: boolean;
+    errors: ValidationError[];
+    normalized?: {
+        templateId: TemplateFamilyId;
+        customization: CustomizationConfig;
+        outputPath: string;
+    };
+}
+
+export interface OnboardingValidationOptions {
+    /** Maximum time (ms) allowed for validation work. Defaults to 5000. */
+    timeoutMs?: number;
+    /** Maximum number of retry attempts for transient failures. Defaults to 2. */
+    maxRetries?: number;
+    /** Optional authorization predicate; returning false yields a DENIED error. */
+    authorize?: (request: unknown) => boolean;
+}
+
+const VALID_TEMPLATE_FAMILIES: readonly TemplateFamilyId[] = [
+    'stellar-dex',
+    'soroban-defi',
+    'payment-gateway',
+    'asset-issuance',
+];
+
+const VALID_NETWORKS = ['mainnet', 'testnet'] as const;
+
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const SAFE_OUTPUT_PATH_RE = /^[a-zA-Z0-9._\-/]+$/;
+
+const DEFAULT_VALIDATION_TIMEOUT_MS = 5000;
+const DEFAULT_VALIDATION_MAX_RETRIES = 2;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeString(value: unknown): string | null {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeBoolean(value: unknown, fallback: boolean): boolean {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') {
+        const lowered = value.trim().toLowerCase();
+        if (lowered === 'true') return true;
+        if (lowered === 'false') return false;
+    }
+    return fallback;
+}
+
+function normalizeOutputPath(value: unknown): string | null {
+    const raw = normalizeString(value);
+    if (!raw) return null;
+    // Reject traversal and absolute paths; normalize separators.
+    const normalized = raw.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
+    if (normalized.startsWith('/') || normalized.includes('..')) return null;
+    if (!SAFE_OUTPUT_PATH_RE.test(normalized)) return null;
+    return normalized;
+}
+
+function validateCustomization(
+    input: unknown,
+    errors: ValidationError[]
+): CustomizationConfig | null {
+    if (!isPlainObject(input)) {
+        errors.push({
+            field: 'customization',
+            code: 'MALFORMED_INPUT',
+            message: 'customization must be an object',
+        });
+        return null;
+    }
+
+    const branding = input.branding;
+    const features = input.features;
+    const stellar = input.stellar;
+
+    if (!isPlainObject(branding)) {
+        errors.push({
+            field: 'customization.branding',
+            code: 'MALFORMED_INPUT',
+            message: 'branding must be an object',
+        });
+    }
+    if (!isPlainObject(features)) {
+        errors.push({
+            field: 'customization.features',
+            code: 'MALFORMED_INPUT',
+            message: 'features must be an object',
+        });
+    }
+    if (!isPlainObject(stellar)) {
+        errors.push({
+            field: 'customization.stellar',
+            code: 'MALFORMED_INPUT',
+            message: 'stellar must be an object',
+        });
+    }
+    if (errors.length > 0) return null;
+
+    const b = branding as Record<string, unknown>;
+    const f = features as Record<string, unknown>;
+    const s = stellar as Record<string, unknown>;
+
+    const appName = normalizeString(b.appName);
+    if (!appName) {
+        errors.push({
+            field: 'customization.branding.appName',
+            code: 'EMPTY_INPUT',
+            message: 'appName is required',
+        });
+    }
+
+    const primaryColor = normalizeString(b.primaryColor);
+    if (!primaryColor || !HEX_COLOR_RE.test(primaryColor)) {
+        errors.push({
+            field: 'customization.branding.primaryColor',
+            code: primaryColor ? 'MALFORMED_INPUT' : 'EMPTY_INPUT',
+            message: 'primaryColor must be a valid hex color',
+        });
+    }
+
+    const secondaryColor = normalizeString(b.secondaryColor);
+    if (!secondaryColor || !HEX_COLOR_RE.test(secondaryColor)) {
+        errors.push({
+            field: 'customization.branding.secondaryColor',
+            code: secondaryColor ? 'MALFORMED_INPUT' : 'EMPTY_INPUT',
+            message: 'secondaryColor must be a valid hex color',
+        });
+    }
+
+    const fontFamily = normalizeString(b.fontFamily);
+    if (!fontFamily) {
+        errors.push({
+            field: 'customization.branding.fontFamily',
+            code: 'EMPTY_INPUT',
+            message: 'fontFamily is required',
+        });
+    }
+
+    const network = normalizeString(s.network);
+    if (!network || !(VALID_NETWORKS as readonly string[]).includes(network)) {
+        errors.push({
+            field: 'customization.stellar.network',
+            code: network ? 'MALFORMED_INPUT' : 'EMPTY_INPUT',
+            message: 'network must be "mainnet" or "testnet"',
+        });
+    }
+
+    const horizonUrl = normalizeString(s.horizonUrl);
+    if (!horizonUrl || !/^https?:\/\//i.test(horizonUrl)) {
+        errors.push({
+            field: 'customization.stellar.horizonUrl',
+            code: horizonUrl ? 'MALFORMED_INPUT' : 'EMPTY_INPUT',
+            message: 'horizonUrl must be a valid http(s) URL',
+        });
+    }
+
+    const sorobanRpcUrlRaw = s.sorobanRpcUrl;
+    let sorobanRpcUrl: string | undefined;
+    if (sorobanRpcUrlRaw !== undefined && sorobanRpcUrlRaw !== null && sorobanRpcUrlRaw !== '') {
+        const normalized = normalizeString(sorobanRpcUrlRaw);
+        if (!normalized || !/^https?:\/\//i.test(normalized)) {
+            errors.push({
+                field: 'customization.stellar.sorobanRpcUrl',
+                code: 'MALFORMED_INPUT',
+                message: 'sorobanRpcUrl must be a valid http(s) URL',
+            });
+        } else {
+            sorobanRpcUrl = normalized;
+        }
+    }
+
+    if (errors.length > 0) return null;
+
+    const normalizedBranding: BrandingConfig = {
+        appName: appName!,
+        primaryColor: primaryColor!,
+        secondaryColor: secondaryColor!,
+        fontFamily: fontFamily!,
+    };
+
+    const normalizedFeatures: FeatureConfig = {
+        enableCharts: normalizeBoolean(f.enableCharts, false),
+        enableTransactionHistory: normalizeBoolean(f.enableTransactionHistory, false),
+        enableAnalytics: normalizeBoolean(f.enableAnalytics, false),
+        enableNotifications: normalizeBoolean(f.enableNotifications, false),
+    };
+
+    const normalizedStellar: StellarConfig = {
+        network: network as 'mainnet' | 'testnet',
+        horizonUrl: horizonUrl!,
+        sorobanRpcUrl,
+    };
+
+    return {
+        branding: normalizedBranding,
+        features: normalizedFeatures,
+        stellar: normalizedStellar,
+    };
+}
+
+/**
+ * Strictly validate and normalize an onboarding generation request.
+ * Deterministic: identical input always yields identical errors in a stable order.
+ */
+export function validateOnboardingRequest(
+    input: unknown,
+    options: OnboardingValidationOptions = {}
+): OnboardingValidationResult {
+    const errors: ValidationError[] = [];
+
+    if (options.authorize && !options.authorize(input)) {
+        return {
+            valid: false,
+            errors: [
+                {
+                    field: 'request',
+                    code: 'DENIED',
+                    message: 'Access to code generation is denied',
+                },
+            ],
+        };
+    }
+
+    if (input === null || input === undefined) {
+        return {
+            valid: false,
+            errors: [
+                {
+                    field: 'request',
+                    code: 'EMPTY_INPUT',
+                    message: 'request is required',
+                },
+            ],
+        };
+    }
+
+    if (!isPlainObject(input)) {
+        return {
+            valid: false,
+            errors: [
+                {
+                    field: 'request',
+                    code: 'MALFORMED_INPUT',
+                    message: 'request must be an object',
+                },
+            ],
+        };
+    }
+
+    const templateIdRaw = normalizeString(input.templateId);
+    if (!templateIdRaw) {
+        errors.push({
+            field: 'templateId',
+            code: 'EMPTY_INPUT',
+            message: 'templateId is required',
+        });
+    } else if (!(VALID_TEMPLATE_FAMILIES as readonly string[]).includes(templateIdRaw)) {
+        errors.push({
+            field: 'templateId',
+            code: 'INVALID_TEMPLATE',
+            message: `templateId must be one of: ${VALID_TEMPLATE_FAMILIES.join(', ')}`,
+        });
+    }
+
+    const outputPath = normalizeOutputPath(input.outputPath);
+    if (!outputPath) {
+        errors.push({
+            field: 'outputPath',
+            code: input.outputPath === undefined || input.outputPath === null || input.outputPath === ''
+                ? 'EMPTY_INPUT'
+                : 'INVALID_OUTPUT_PATH',
+            message: 'outputPath must be a safe relative path',
+        });
+    }
+
+    const customization = validateCustomization(input.customization, errors);
+
+    if (errors.length > 0 || !customization || !templateIdRaw || !outputPath) {
+        return { valid: false, errors };
+    }
+
+    return {
+        valid: true,
+        errors: [],
+        normalized: {
+            templateId: templateIdRaw as TemplateFamilyId,
+            customization,
+            outputPath,
+        },
+    };
+}
+=======
+
 // ── Network constants ─────────────────────────────────────────────────────────
 
 export const NETWORK_PASSPHRASE: Record<'mainnet' | 'testnet', string> = {
@@ -54,6 +369,8 @@ export type TemplateFamilyId =
 // ── Generator ─────────────────────────────────────────────────────────────────
 
 export class CodeGeneratorService {
+    private readonly inFlight = new Map<string, Promise<GenerationResult>>();
+
     /**
      * Generate all files for a given template + customization.
      * Returns a GenerationResult with the full file tree.
@@ -81,6 +398,131 @@ export class CodeGeneratorService {
                 errors: [{ file: 'unknown', message: err?.message ?? String(err), severity: 'error' }],
             };
         }
+    }
+
+    /**
+     * Validate and generate from an untrusted onboarding payload.
+     * Handles empty/malformed input, denied access, timeouts, and retries
+     * without duplicating work for concurrent identical requests.
+     */
+    async generateFromOnboarding(
+        input: unknown,
+        options: OnboardingValidationOptions = {}
+    ): Promise<GenerationResult> {
+        const timeoutMs = options.timeoutMs ?? DEFAULT_VALIDATION_TIMEOUT_MS;
+        const maxRetries = options.maxRetries ?? DEFAULT_VALIDATION_MAX_RETRIES;
+
+        const validation = validateOnboardingRequest(input, options);
+        if (!validation.valid || !validation.normalized) {
+            return {
+                success: false,
+                generatedFiles: [],
+                errors: validation.errors.map((e) => ({
+                    file: e.field,
+                    message: `${e.code}: ${e.message}`,
+                    severity: 'error' as const,
+                })),
+            };
+        }
+
+        const { templateId, customization, outputPath } = validation.normalized;
+        const dedupeKey = JSON.stringify({ templateId, customization, outputPath });
+
+        const existing = this.inFlight.get(dedupeKey);
+        if (existing) {
+            return existing;
+        }
+
+        const work = this.runWithTimeoutAndRetry(
+            () =>
+                this.generate({
+                    templateFamily: templateId,
+                    customization,
+                    outputPath,
+                } as GenerationRequest & { templateFamily: TemplateFamilyId }),
+            timeoutMs,
+            maxRetries
+        ).finally(() => {
+            this.inFlight.delete(dedupeKey);
+        });
+
+        this.inFlight.set(dedupeKey, work);
+        return work;
+    }
+
+    private async runWithTimeoutAndRetry(
+        task: () => GenerationResult,
+        timeoutMs: number,
+        maxRetries: number
+    ): Promise<GenerationResult> {
+        let lastError: ValidationError | null = null;
+
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            try {
+                const result = await this.withTimeout(
+                    Promise.resolve().then(task),
+                    timeoutMs
+                );
+                if (result.success) return result;
+                // Deterministic generation failure: do not retry.
+                return result;
+            } catch (err: any) {
+                if (err && err.__timeout) {
+                    lastError = {
+                        field: 'request',
+                        code: 'TIMEOUT',
+                        message: `Generation timed out after ${timeoutMs}ms`,
+                    };
+                    continue;
+                }
+                return {
+                    success: false,
+                    generatedFiles: [],
+                    errors: [
+                        {
+                            file: 'unknown',
+                            message: err?.message ?? String(err),
+                            severity: 'error',
+                        },
+                    ],
+                };
+            }
+        }
+
+        return {
+            success: false,
+            generatedFiles: [],
+            errors: [
+                {
+                    file: lastError?.field ?? 'request',
+                    message: `${lastError?.code ?? 'TIMEOUT'}: ${lastError?.message ?? 'Generation timed out'}`,
+                    severity: 'error',
+                },
+            ],
+        };
+    }
+
+    private withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+            return promise;
+        }
+        return new Promise<T>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                const err: any = new Error(`Timed out after ${timeoutMs}ms`);
+                err.__timeout = true;
+                reject(err);
+            }, timeoutMs);
+            promise.then(
+                (value) => {
+                    clearTimeout(timer);
+                    resolve(value);
+                },
+                (err) => {
+                    clearTimeout(timer);
+                    reject(err);
+                }
+            );
+        });
     }
 
     // ── Config file ───────────────────────────────────────────────────────────

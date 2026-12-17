@@ -127,12 +127,16 @@ export function createLogger(ctx: LogContext): Logger {
         extra?: Record<string, unknown>,
     ): LogEntry {
         const { correlationId, ...ctxRest } = ctx;
+        const mergedMetadata = redact({ ...ctxRest, ...extra });
         const entry: LogEntry = {
             level,
             message,
             correlationId,
             timestamp: new Date().toISOString(),
-            metadata: { ...ctxRest, ...extra },
+            metadata:
+                mergedMetadata && typeof mergedMetadata === 'object' && !Array.isArray(mergedMetadata)
+                    ? (mergedMetadata as Record<string, unknown>)
+                    : {},
         };
         if (err instanceof Error && err.stack) {
             entry.stack = err.stack;
@@ -149,6 +153,7 @@ export function createLogger(ctx: LogContext): Logger {
         metadata?: Record<string, unknown>;
     }): AuditLogEntry {
         const { correlationId } = ctx;
+        const redactedMetadata = redact(params.metadata || {});
         return {
             level: 'audit',
             userId: params.userId,
@@ -158,7 +163,12 @@ export function createLogger(ctx: LogContext): Logger {
             timestamp: new Date().toISOString(),
             correlationId,
             ipAddress: params.ipAddress,
-            metadata: params.metadata || {},
+            metadata:
+                redactedMetadata &&
+                typeof redactedMetadata === 'object' &&
+                !Array.isArray(redactedMetadata)
+                    ? (redactedMetadata as Record<string, unknown>)
+                    : {},
         };
     }
 
@@ -202,25 +212,80 @@ const SENSITIVE_KEYS = new Set([
     'x-api-key',
 ]);
 
+const MAX_REDACT_DEPTH = 10;
+const REDACTED = '[REDACTED]';
+const TRUNCATED = '[TRUNCATED]';
+
+function isSensitiveKey(key: string): boolean {
+    return SENSITIVE_KEYS.has(key.toLowerCase());
+}
+
 /**
  * Recursively redacts sensitive keys from an object or array.
  * Returns a new object/array, leaving the original untouched.
+ *
+ * - Handles nested objects and arrays at any depth (up to MAX_REDACT_DEPTH).
+ * - Protects against circular references via a visited set.
+ * - Safely handles Maps, Sets, and non-serializable values.
  */
-export function redact(obj: unknown, depth = 0): unknown {
-    if (depth > 10 || !obj || typeof obj !== 'object') {
+export function redact(obj: unknown, depth = 0, seen: WeakSet<object> = new WeakSet()): unknown {
+    if (obj === null || obj === undefined) {
         return obj;
     }
 
+    if (typeof obj !== 'object') {
+        // Primitives (including functions/symbols) are returned as-is.
+        return obj;
+    }
+
+    if (depth > MAX_REDACT_DEPTH) {
+        return TRUNCATED;
+    }
+
+    if (seen.has(obj)) {
+        return '[Circular]';
+    }
+    seen.add(obj);
+
     if (Array.isArray(obj)) {
-        return obj.map((item) => redact(item, depth + 1));
+        return obj.map((item) => redact(item, depth + 1, seen));
+    }
+
+    if (obj instanceof Map) {
+        const mapResult: Record<string, unknown> = {};
+        for (const [key, value] of obj.entries()) {
+            const keyStr = String(key);
+            mapResult[keyStr] = isSensitiveKey(keyStr)
+                ? REDACTED
+                : redact(value, depth + 1, seen);
+        }
+        return mapResult;
+    }
+
+    if (obj instanceof Set) {
+        return Array.from(obj.values()).map((item) => redact(item, depth + 1, seen));
+    }
+
+    if (obj instanceof Date) {
+        return obj.toISOString();
+    }
+
+    if (obj instanceof Error) {
+        return {
+            name: obj.name,
+            message: obj.message,
+            ...(obj.stack ? { stack: obj.stack } : {}),
+        };
     }
 
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-        if (SENSITIVE_KEYS.has(key.toLowerCase())) {
-            result[key] = '[REDACTED]';
-        } else if (typeof value === 'object' && value !== null) {
-            result[key] = redact(value, depth + 1);
+        if (isSensitiveKey(key)) {
+            result[key] = REDACTED;
+        } else if (value !== null && typeof value === 'object') {
+            result[key] = redact(value, depth + 1, seen);
+        } else if (typeof value === 'function' || typeof value === 'symbol') {
+            result[key] = String(value);
         } else {
             result[key] = value;
         }
@@ -295,6 +360,7 @@ export function withLogging<TParams = {}>(handler: RouteHandler<TParams>) {
                 method,
                 url,
                 durationMs: duration,
+                error: redact(err),
             });
 
             const response = NextResponse.json(
