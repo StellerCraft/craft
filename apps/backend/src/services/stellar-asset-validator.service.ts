@@ -159,18 +159,30 @@ export class StellarAssetValidator {
                 };
             }
 
-            const data = await response.json() as { _embedded?: { records?: Array<{ amount: string }> } };
-            const records = data._embedded?.records ?? [];
+            const data = await response.json() as { _embedded?: { records?: unknown } } | null;
+            const rawRecords = data?._embedded?.records;
 
-            if (records.length === 0) {
+            if (rawRecords === undefined) {
                 return { exists: false, assetCode, issuer };
+            }
+            if (!Array.isArray(rawRecords)) {
+                return { exists: false, assetCode, issuer, error: 'Horizon returned a malformed assets response' };
+            }
+            if (rawRecords.length === 0) {
+                return { exists: false, assetCode, issuer };
+            }
+
+            // Partial records (missing or non-string `amount`) must not be reported as a valid asset.
+            const first = rawRecords[0] as { amount?: unknown } | null;
+            if (typeof first !== 'object' || first === null || typeof first.amount !== 'string') {
+                return { exists: false, assetCode, issuer, error: 'Horizon returned a malformed asset record' };
             }
 
             return {
                 exists: true,
                 assetCode,
                 issuer,
-                supply: records[0].amount,
+                supply: first.amount,
             };
         } catch (err: unknown) {
             return {

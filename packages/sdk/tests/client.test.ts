@@ -465,3 +465,77 @@ describe('Deployment methods', () => {
     await expect(client.getDeploymentHealth('dep-1')).rejects.toBeInstanceOf(CraftApiError);
   });
 });
+
+describe('Request retry and error handling', () => {
+  const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json', ...headers },
+    });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('wraps a non-429 error response in CraftApiError without retrying a mutation', async () => {
+    const fetch = vi.fn().mockResolvedValue(json({ message: 'Boom' }, 500));
+    vi.stubGlobal('fetch', fetch);
+    const client = new CraftClient({ baseUrl: BASE_URL });
+
+    const err = await client
+      .createCheckoutSession({ priceId: 'p', successUrl: 's', cancelUrl: 'c' })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(CraftApiError);
+    expect(err).toMatchObject({ status: 500, message: 'Boom' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a 429 mutation after Retry-After and resends the same body', async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json({ error: 'slow down' }, 429, { 'Retry-After': '0' }))
+      .mockResolvedValueOnce(json({ sessionId: 's1', url: 'https://pay.example' }));
+    vi.stubGlobal('fetch', fetch);
+    const client = new CraftClient({ baseUrl: BASE_URL });
+
+    const result = await client.createCheckoutSession({ priceId: 'p', successUrl: 's', cancelUrl: 'c' });
+
+    expect(result).toEqual({ sessionId: 's1', url: 'https://pay.example' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0][1].method).toBe('POST');
+    expect(fetch.mock.calls[1][1].body).toBe(fetch.mock.calls[0][1].body);
+  });
+
+  it('throws RATE_LIMITED after maxRetries 429 responses', async () => {
+    const fetch = vi.fn().mockImplementation(async () => json({ error: 'nope' }, 429, { 'Retry-After': '0' }));
+    vi.stubGlobal('fetch', fetch);
+    const client = new CraftClient({ baseUrl: BASE_URL, maxRetries: 2 });
+
+    await expect(client.getProfile()).rejects.toMatchObject({ status: 429, code: 'RATE_LIMITED' });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('fails fast without retrying when Retry-After exceeds maxRetryDelayMs', async () => {
+    const fetch = vi.fn().mockResolvedValue(json({ error: 'slow' }, 429, { 'Retry-After': '120' }));
+    vi.stubGlobal('fetch', fetch);
+    const client = new CraftClient({ baseUrl: BASE_URL, maxRetryDelayMs: 1_000 });
+
+    await expect(client.getProfile()).rejects.toMatchObject({ status: 429, code: 'RATE_LIMITED' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects with TIMEOUT when a request stalls past timeoutMs', async () => {
+    const fetch = vi.fn().mockImplementation(
+      (_url: string, init: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    const client = new CraftClient({ baseUrl: BASE_URL, timeoutMs: 10 });
+
+    await expect(client.signOut()).rejects.toMatchObject({ status: 0, code: 'TIMEOUT' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
