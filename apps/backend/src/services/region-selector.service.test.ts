@@ -210,6 +210,40 @@ describe('RegionSelectorService.selectRegion', () => {
         expect(result.fallback).toBe(true);
     });
 
+    it('routes around one failed regional probe and chooses the best reachable region', async () => {
+        const probe = vi.fn((url: string) => {
+            if (url === regionHealthUrl('us-east-1')) return Promise.reject(new Error('regional health unavailable'));
+            if (url === regionHealthUrl('eu-west-1')) return Promise.resolve(45);
+            if (url === regionHealthUrl('ap-southeast-1')) return Promise.resolve(120);
+            if (url === horizonTestnet) return Promise.resolve(30);
+            return Promise.reject(new Error('unexpected probe URL'));
+        });
+        const svc = new RegionSelectorService(mock.client, { probe, now: () => NOW });
+
+        const result = await svc.selectRegion({ cacheKey: 'user-1:testnet', network: 'testnet' });
+
+        expect(result.region).toBe('eu-west-1');
+        expect(result.fallback).toBe(false);
+        expect(result.cached).toBe(false);
+        expect(result.measurements?.find(({ region }) => region === 'us-east-1')).toMatchObject({
+            userLatencyMs: Infinity,
+            horizonLatencyMs: 30,
+        });
+        expect(mock.upserts[0]).toMatchObject({ selected_region: 'eu-west-1' });
+    });
+
+    it('uses the default region when every router and Horizon probe rejects', async () => {
+        const probe = vi.fn(() => Promise.reject(new Error('regional probe failed')));
+        const svc = new RegionSelectorService(mock.client, { probe, now: () => NOW });
+
+        const result = await svc.selectRegion({ cacheKey: 'user-2:testnet', network: 'testnet' });
+
+        expect(result.region).toBe(DEFAULT_REGION);
+        expect(result.fallback).toBe(true);
+        expect(result.score).toBeNull();
+        expect(mock.upserts[0]).toMatchObject({ selected_region: DEFAULT_REGION });
+    });
+
     it('honours REGION_HEALTH_* env overrides for endpoint URLs', () => {
         vi.stubEnv('REGION_HEALTH_US_EAST_1', 'https://custom.example/health');
         expect(regionHealthUrl('us-east-1')).toBe('https://custom.example/health');
