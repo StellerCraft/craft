@@ -436,6 +436,14 @@ describe('Accessibility Audit — WCAG 2.1 AA', () => {
   // ── Full Report ─────────────────────────────────────────────────────────────
 
   describe('Accessibility report generation', () => {
+    it('reports all four templates as distinct audit targets', () => {
+      expect(new Set(TEMPLATE_NAMES).size).toBe(4);
+      expect(reports.size).toBe(TEMPLATE_NAMES.length);
+      for (const name of TEMPLATE_NAMES) {
+        expect(reports.get(name)?.template).toBe(name);
+      }
+    });
+
     it('generates a report for each template', () => {
       expect(reports.size).toBe(TEMPLATE_NAMES.length);
     });
