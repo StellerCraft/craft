@@ -1,4 +1,4 @@
-import { StellarAsset, AssetPair } from './stellar';
+import { StellarAsset, AssetPair, StellarNetwork } from './stellar';
 
 export interface CustomizationConfig {
     branding: BrandingConfig;
@@ -22,7 +22,7 @@ export interface FeatureConfig {
 }
 
 export interface StellarConfig {
-    network: 'mainnet' | 'testnet';
+    network: StellarNetwork;
     horizonUrl: string;
     sorobanRpcUrl?: string;
     assetPairs?: AssetPair[];

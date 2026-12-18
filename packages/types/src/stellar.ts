@@ -28,8 +28,22 @@ export interface AssetPair {
     counter: StellarAsset;
 }
 
+/** All Stellar networks the platform supports. Single source of truth for network literals. */
+export const STELLAR_NETWORKS = ['mainnet', 'testnet'] as const;
+
+export type StellarNetwork = (typeof STELLAR_NETWORKS)[number];
+
+/**
+ * Returns true only for an exact, canonical network identifier. Deliberately
+ * does not trim or case-fold: `" mainnet "` and `"MAINNET"` are rejected so
+ * callers cannot silently accept non-canonical values.
+ */
+export function isStellarNetwork(value: unknown): value is StellarNetwork {
+    return typeof value === 'string' && (STELLAR_NETWORKS as readonly string[]).includes(value);
+}
+
 export interface StellarNetworkConfig {
-    network: 'mainnet' | 'testnet';
+    network: StellarNetwork;
     horizonUrl: string;
     networkPassphrase: string;
     sorobanRpcUrl?: string;

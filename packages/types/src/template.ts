@@ -1,3 +1,5 @@
+import type { StellarNetwork } from './stellar';
+
 export type TemplateCategory = 'dex' | 'lending' | 'payment' | 'asset-issuance';
 
 /** All allowed template categories — use for validation and documentation. */
@@ -59,7 +61,7 @@ export interface FeatureToggles {
 }
 
 export interface StellarConfiguration {
-    network: { type: 'enum'; values: ['mainnet', 'testnet']; required: true };
+    network: { type: 'enum'; values: StellarNetwork[]; required: true };
     horizonUrl: { type: 'string'; required: true };
     sorobanRpcUrl: { type: 'string'; required: false };
     assetPairs: { type: 'array'; required: false };

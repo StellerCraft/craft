@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isStellarNetwork } from '@craft/types';
 import type { CustomizationConfig, ValidationResult, ValidationError } from '@craft/types';
 import { validateContractAddresses } from '@/lib/stellar/contract-validation';
 import { validateAssetPairs } from '@/lib/stellar/validate-asset-pairs';
@@ -50,7 +51,7 @@ function businessRuleErrors(config: CustomizationConfig): ValidationError[] {
     const errors: ValidationError[] = [];
     const { network, horizonUrl, contractAddresses } = config.stellar;
 
-    if (network !== 'mainnet' && network !== 'testnet') {
+    if (!isStellarNetwork(network)) {
         errors.push({
             field: 'stellar.network',
             message: 'Network must be either mainnet or testnet',
