@@ -73,7 +73,26 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
   const [loading, setLoading] = useState(true);
 
   const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMounted = useRef(true);
+
+  // Cancels a pending "saved -> idle" reset so it cannot overwrite a newer status.
+  const cancelStatusReset = useCallback(() => {
+    if (statusResetTimer.current) {
+      clearTimeout(statusResetTimer.current);
+      statusResetTimer.current = null;
+    }
+  }, []);
+
+  // Shows "saved" for 2 s, replacing any reset still pending from an earlier save.
+  const markSaved = useCallback(() => {
+    cancelStatusReset();
+    setSaveState('saved');
+    statusResetTimer.current = setTimeout(() => {
+      statusResetTimer.current = null;
+      if (isMounted.current) setSaveState('idle');
+    }, 2000);
+  }, [cancelStatusReset]);
 
   // Load draft on mount
   useEffect(() => {
@@ -109,8 +128,9 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
       cancelled = true;
       isMounted.current = false;
       if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
+      cancelStatusReset();
     };
-  }, [templateId]);
+  }, [templateId, cancelStatusReset]);
 
   const isDirty = JSON.stringify(config) !== JSON.stringify(savedSnapshot);
 
@@ -127,6 +147,7 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
     async (next?: CustomizationConfig) => {
       const configToSave = next ?? config;
       if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
+      cancelStatusReset();
       setSaveState('saving');
       try {
         const res = await fetch(`/api/drafts/${templateId}`, {
@@ -137,17 +158,14 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
         if (!res.ok) throw new Error(`Save failed (${res.status})`);
         if (isMounted.current) {
           setSavedSnapshot(configToSave);
-          setSaveState('saved');
           // Reset to idle after 2 s so the "Saved" indicator fades
-          setTimeout(() => {
-            if (isMounted.current) setSaveState('idle');
-          }, 2000);
+          markSaved();
         }
       } catch {
         if (isMounted.current) setSaveState('error');
       }
     },
-    [config, templateId],
+    [config, templateId, cancelStatusReset, markSaved],
   );
 
 /**
@@ -167,11 +185,13 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
   const setConfig = useCallback(
     (next: CustomizationConfig) => {
       setConfigState(next);
+      cancelStatusReset();
       setSaveState('idle');
 
       // Debounced auto-save
       if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
       autoSaveTimer.current = setTimeout(() => {
+        cancelStatusReset();
         setSaveState('saving');
         fetch(`/api/drafts/${templateId}`, {
           method: 'POST',
@@ -182,10 +202,7 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
             if (!res.ok) throw new Error();
             if (isMounted.current) {
               setSavedSnapshot(next);
-              setSaveState('saved');
-              setTimeout(() => {
-                if (isMounted.current) setSaveState('idle');
-              }, 2000);
+              markSaved();
             }
           })
           .catch(() => {
@@ -193,7 +210,7 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
           });
       }, AUTO_SAVE_DELAY_MS);
     },
-    [templateId],
+    [templateId, cancelStatusReset, markSaved],
   );
 
   return { config, isDirty, saveState, loadError, loading, setConfig, save };

@@ -16,12 +16,15 @@ import {
   type RegionalAuthContext,
   type AuthResponse,
 } from './auth-utils.ts';
-
-interface SignInRequest {
-  email: string;
-  password: string;
-  region?: string;
-}
+import { SUPPORTED_REGIONS } from '../_shared/regions.ts';
+import {
+  isInvalidCredentialsError,
+  orderRegionsForSignIn,
+  resolveSignInFailure,
+  validateSignInRequest,
+  type RegionSignInAttempt,
+  type SignInFailure,
+} from './sign-in-resolution.ts';
 
 interface SignInResponse {
   userId: string;
@@ -76,48 +79,33 @@ async function signInInRegion(
 }
 
 /**
- * Try sign-in with fallback to other regions
- * Returns successful login or tries next region
+ * Try sign-in with fallback to other regions.
+ * Returns the first successful login, or the resolved failure once every region has been tried.
  */
 async function signInWithRegionalFallback(
   email: string,
   password: string,
   primaryRegion: string
-): Promise<{ success: boolean; data?: any; region?: string; error?: string }> {
-  const allRegions = ['us-east', 'eu-west', 'ap-southeast'];
-  
-  // Reorder regions to try primary first
-  const regionsInOrder = [
-    primaryRegion,
-    ...allRegions.filter((r) => r !== primaryRegion),
-  ];
+): Promise<
+  | { success: true; data: any; region: string }
+  | { success: false; failure: SignInFailure }
+> {
+  const attempts: RegionSignInAttempt[] = [];
 
-  for (const region of regionsInOrder) {
-    try {
-      const result = await signInInRegion(region, email, password);
+  for (const region of orderRegionsForSignIn(primaryRegion, SUPPORTED_REGIONS)) {
+    const result = await signInInRegion(region, email, password);
 
-      if (result.success) {
-        return {
-          success: true,
-          data: result.data,
-          region,
-        };
-      }
-
-      // If user not found in this region, continue to next
-      if (result.error?.includes('Invalid login credentials')) {
-        continue;
-      }
-    } catch (error) {
-      console.warn(`Sign-in attempt failed in region ${region}:`, error);
-      continue;
+    if (result.success) {
+      return { success: true, data: result.data, region };
     }
+
+    attempts.push({
+      region,
+      outcome: isInvalidCredentialsError(result.error) ? 'invalid_credentials' : 'unavailable',
+    });
   }
 
-  return {
-    success: false,
-    error: 'Authentication failed in all regions. Invalid credentials.',
-  };
+  return { success: false, failure: resolveSignInFailure(attempts) };
 }
 
 /**
@@ -138,9 +126,9 @@ async function handleSignIn(req: Request): Promise<Response> {
     };
 
     // Parse request body
-    let body: SignInRequest;
+    let rawBody: unknown;
     try {
-      body = await req.json();
+      rawBody = await req.json();
     } catch {
       return new Response(
         JSON.stringify(
@@ -154,43 +142,51 @@ async function handleSignIn(req: Request): Promise<Response> {
     }
 
     // Validate input
-    if (!body.email || !body.password) {
+    const validation = validateSignInRequest(rawBody, SUPPORTED_REGIONS);
+    if (!validation.ok) {
       await logAuthEvent(null, 'failure', detectedRegion, requestId, {
-        reason: 'Missing email or password',
+        reason: validation.message,
       });
 
       return new Response(
         JSON.stringify(
           createAuthResponse(false, context, undefined, {
-            code: 'MISSING_FIELDS',
-            message: 'Email and password are required',
+            code: validation.code,
+            message: validation.message,
           })
         ),
         { status: 400, headers: { 'Content-Type': 'application/json' } }
       );
     }
 
+    const { email, password, region } = validation.value;
+
     // Attempt sign-in with regional fallback
     const signInResult = await signInWithRegionalFallback(
-      body.email,
-      body.password,
-      body.region || detectedRegion
+      email,
+      password,
+      region || detectedRegion
     );
 
     if (!signInResult.success) {
+      const { failure } = signInResult;
+
       await logAuthEvent(null, 'failure', detectedRegion, requestId, {
-        reason: signInResult.error,
-        email: body.email,
+        reason: failure.message,
+        code: failure.code,
+        email,
       });
+
+      const status = failure.code === 'SERVICE_UNAVAILABLE' ? 503 : 401;
 
       return new Response(
         JSON.stringify(
           createAuthResponse(false, context, undefined, {
-            code: 'AUTH_FAILED',
-            message: signInResult.error || 'Authentication failed',
+            code: failure.code,
+            message: failure.message,
           })
         ),
-        { status: 401, headers: { 'Content-Type': 'application/json' } }
+        { status, headers: { 'Content-Type': 'application/json' } }
       );
     }
 
@@ -226,7 +222,7 @@ async function handleSignIn(req: Request): Promise<Response> {
 
     const responseData: SignInResponse = {
       userId: user.id,
-      email: user.email || body.email,
+      email: user.email || email,
       accessToken: session.access_token,
       refreshToken: session.refresh_token,
       expiresIn: session.expires_in,
