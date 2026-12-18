@@ -192,7 +192,7 @@ async function handleRefresh(req: Request): Promise<Response> {
     context.region = refreshRegion;
 
     // Verify new token is valid
-    const tokenVerification = await verifyRegionalJWT(session.access_token, refreshRegion);
+    const tokenVerification = await verifyRegionalJWT(session.access_token, refreshRegion, user.id);
 
     if (!tokenVerification.valid) {
       await logAuthEvent(user.id, 'failure', refreshRegion, requestId, {

@@ -246,9 +246,9 @@ GET /router/regional-auth-sign-in?info=true
 ```
 
 **Request Headers**:
-- `cf-ipcountry`: Cloudflare country code (auto-detected)
-- `x-timezone`: User timezone (fallback detection)
-- `x-region-override`: Force specific region (us-east, eu-west, ap-southeast)
+- `cf-ipcountry`: Cloudflare country code (auto-detected). Only exact codes in the EU-West or AP-Southeast country lists are used; anything else falls through to the next signal.
+- `x-timezone`: User timezone (fallback detection). Only `GMT`, `Europe/<zone>` (EU-West), and `Asia/<zone>` or `Australia/<zone>` (AP-Southeast) are honored, with at most 64 characters and no extra path segments. Values such as `GMT+8` or `EuropeEvil` are ignored. Client-supplied, so it is a hint, not proof of location.
+- `x-region-override`: Force specific region (us-east, eu-west, ap-southeast). Unsupported values are ignored. Client-supplied by design, so it is not an authorization boundary.
 
 **Response Headers**:
 - `x-served-by-region`: Region that handled the request

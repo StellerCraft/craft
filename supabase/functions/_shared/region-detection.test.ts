@@ -1,15 +1,5 @@
-I need to look at the actual implementation to write accurate tests. Let me check the current content of the file being created and the helper it tests.
-
-The file `supabase/functions/_shared/region-detection.test.ts` is being created (empty current content). The step says to import `detectRegionFromRequest` and `SUPPORTED_REGIONS` from `./regions.ts`.
-
-However, I don't have the content of `regions.ts` to know the exact API. Based on the issue description, the helper is in `region-detection.ts`, but the step says import from `./regions.ts`. I'll follow the step's instruction and write tests based on the described behavior.
-
-```typescript
 import { assertEquals } from 'https://deno.land/std@0.224.0/assert/mod.ts';
-import {
-  detectRegionFromRequest,
-  SUPPORTED_REGIONS,
-} from './regions.ts';
+import { detectRegionFromRequest, SUPPORTED_REGIONS } from './regions.ts';
 
 function makeRequest(headers: Record<string, string> = {}): Request {
   return new Request('https://example.com/', { headers });
@@ -21,58 +11,81 @@ Deno.test('SUPPORTED_REGIONS contains the expected regions', () => {
   assertEquals(SUPPORTED_REGIONS.includes('ap-southeast'), true);
 });
 
-Deno.test('detectRegionFromRequest returns fallback when no headers are present', () => {
-  const region = detectRegionFromRequest(makeRequest());
-  assertEquals(region, 'us-east');
+Deno.test('returns us-east fallback when no detection headers are present', () => {
+  assertEquals(detectRegionFromRequest(makeRequest()), 'us-east');
 });
 
-Deno.test('detectRegionFromRequest honors x-region-override for each supported region', () => {
+Deno.test('honors x-region-override for each supported region', () => {
   for (const region of SUPPORTED_REGIONS) {
-    const request = makeRequest({ 'x-region-override': region });
-    assertEquals(detectRegionFromRequest(request), region);
+    assertEquals(detectRegionFromRequest(makeRequest({ 'x-region-override': region })), region);
   }
 });
 
-Deno.test('detectRegionFromRequest maps cf-ipcountry to the correct region', () => {
+Deno.test('maps cf-ipcountry to the correct region', () => {
   const cases: Array<[string, string]> = [
     ['US', 'us-east'],
     ['GB', 'eu-west'],
     ['SG', 'ap-southeast'],
   ];
   for (const [country, expected] of cases) {
-    const request = makeRequest({ 'cf-ipcountry': country });
-    assertEquals(detectRegionFromRequest(request), expected);
+    assertEquals(detectRegionFromRequest(makeRequest({ 'cf-ipcountry': country })), expected);
   }
 });
 
-Deno.test('detectRegionFromRequest maps x-timezone to the correct region', () => {
+Deno.test('maps well-formed x-timezone values to the correct region', () => {
   const cases: Array<[string, string]> = [
     ['Europe/London', 'eu-west'],
+    ['Europe/Paris', 'eu-west'],
+    ['GMT', 'eu-west'],
     ['Asia/Singapore', 'ap-southeast'],
+    ['Asia/Ho_Chi_Minh', 'ap-southeast'],
+    ['Australia/Sydney', 'ap-southeast'],
     ['UTC', 'us-east'],
+    ['America/New_York', 'us-east'],
   ];
   for (const [timezone, expected] of cases) {
-    const request = makeRequest({ 'x-timezone': timezone });
-    assertEquals(detectRegionFromRequest(request), expected);
+    assertEquals(detectRegionFromRequest(makeRequest({ 'x-timezone': timezone })), expected);
   }
 });
 
-Deno.test('detectRegionFromRequest ignores an unsupported x-region-override and falls back', () => {
-  const request = makeRequest({ 'x-region-override': 'mars-central' });
-  assertEquals(detectRegionFromRequest(request), 'us-east');
+Deno.test('ignores unsupported x-region-override values and falls back', () => {
+  assertEquals(detectRegionFromRequest(makeRequest({ 'x-region-override': 'mars-central' })), 'us-east');
+  assertEquals(detectRegionFromRequest(makeRequest({ 'x-region-override': 'EU-WEST' })), 'us-east');
 });
 
-Deno.test('detectRegionFromRequest ignores an unsupported cf-ipcountry and falls back', () => {
-  const request = makeRequest({ 'cf-ipcountry': 'ZZ' });
-  assertEquals(detectRegionFromRequest(request), 'us-east');
+Deno.test('ignores unsupported cf-ipcountry values and falls back', () => {
+  assertEquals(detectRegionFromRequest(makeRequest({ 'cf-ipcountry': 'ZZ' })), 'us-east');
+  assertEquals(detectRegionFromRequest(makeRequest({ 'cf-ipcountry': 'XX' })), 'us-east');
 });
 
-Deno.test('detectRegionFromRequest ignores an unsupported x-timezone and falls back', () => {
-  const request = makeRequest({ 'x-timezone': 'Mars/Olympus_Mons' });
-  assertEquals(detectRegionFromRequest(request), 'us-east');
+Deno.test('ignores malformed or unknown x-timezone values and falls back', () => {
+  assertEquals(detectRegionFromRequest(makeRequest({ 'x-timezone': 'Mars/Olympus_Mons' })), 'us-east');
+  assertEquals(detectRegionFromRequest(makeRequest({ 'x-timezone': '' })), 'us-east');
+  assertEquals(detectRegionFromRequest(makeRequest({ 'x-timezone': 'Europe' })), 'us-east');
 });
 
-Deno.test('detectRegionFromRequest prefers a valid x-region-override over cf-ipcountry and x-timezone', () => {
+Deno.test('does not let spoofed x-timezone prefixes select a region', () => {
+  const spoofed = [
+    'GMT+8',
+    'GMT-5',
+    'GMTFake',
+    'EuropeEvil',
+    'Europe/../../Asia',
+    'Europe/London/extra/deep/path',
+    'Asiaonly',
+    'Australia',
+    `Europe/${'a'.repeat(100)}`,
+  ];
+  for (const timezone of spoofed) {
+    assertEquals(
+      detectRegionFromRequest(makeRequest({ 'x-timezone': timezone })),
+      'us-east',
+      `x-timezone=${timezone} should not select a region`,
+    );
+  }
+});
+
+Deno.test('prefers a valid x-region-override over cf-ipcountry and x-timezone', () => {
   const request = makeRequest({
     'x-region-override': 'ap-southeast',
     'cf-ipcountry': 'GB',
