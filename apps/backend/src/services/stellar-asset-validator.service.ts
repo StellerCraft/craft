@@ -8,6 +8,8 @@
  * Issue: #246
  */
 
+import { StrKey } from 'stellar-sdk';
+
 export interface AssetValidationResult {
     valid: boolean;
     error?: {
@@ -101,7 +103,9 @@ export function validateAssetIssuer(issuer: unknown): AssetValidationResult {
         };
     }
 
-    if (typeof issuer !== 'string' || !STELLAR_ADDRESS_RE.test(issuer)) {
+    // The regex only checks shape; StrKey.isValidEd25519PublicKey also verifies
+    // the embedded CRC-16 checksum so typo'd addresses are rejected.
+    if (typeof issuer !== 'string' || !STELLAR_ADDRESS_RE.test(issuer) || !StrKey.isValidEd25519PublicKey(issuer)) {
         return {
             valid: false,
             error: {

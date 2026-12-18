@@ -45,6 +45,15 @@ describe('validateAssetIssuer', () => {
     it('rejects non-string', () => {
         expect(validateAssetIssuer(42).valid).toBe(false);
     });
+
+    it('rejects a G-address with a bad strkey checksum (shape-valid typo)', () => {
+        // A 56-char address encodes exactly 35 bytes, so changing the final char
+        // always alters the stored CRC-16 and must fail the checksum.
+        const typo = VALID_ISSUER.slice(0, -1) + (VALID_ISSUER.endsWith('Y') ? 'X' : 'Y');
+        const r = validateAssetIssuer(typo);
+        expect(r.valid).toBe(false);
+        expect(r.error?.code).toBe('ASSET_ISSUER_INVALID');
+    });
 });
 
 describe('StellarAssetValidator.checkExistence', () => {

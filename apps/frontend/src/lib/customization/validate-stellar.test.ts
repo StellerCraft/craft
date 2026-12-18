@@ -155,6 +155,35 @@ describe('validateStellarConfig — assetPairs', () => {
         expect(result.valid).toBe(true);
     });
 
+    it('rejects a pair whose base and counter are the same native asset', () => {
+        const result = validateStellarConfig({
+            ...validTestnet,
+            assetPairs: [{ base: nativeAsset, counter: nativeAsset }],
+        });
+        expect(result.valid).toBe(false);
+        expect(result.errors).toEqual([
+            expect.objectContaining({ field: 'assetPairs.0', code: 'CUSTOM' }),
+        ]);
+    });
+
+    it('rejects a pair whose base and counter are the same non-native asset', () => {
+        const result = validateStellarConfig({
+            ...validTestnet,
+            assetPairs: [{ base: usdcAsset, counter: { ...usdcAsset } }],
+        });
+        expect(result.valid).toBe(false);
+        expect(result.errors.some((e) => e.field === 'assetPairs.0')).toBe(true);
+    });
+
+    it('accepts two assets that share a code but have different issuers', () => {
+        const otherIssuer = { ...usdcAsset, issuer: 'GAQZJ5HLRBOKW7A6FHXPPIMTSN2XHYDT7SUK64GJAQHMBXBPS23UJLZA' };
+        const result = validateStellarConfig({
+            ...validTestnet,
+            assetPairs: [{ base: usdcAsset, counter: otherIssuer }],
+        });
+        expect(result.valid).toBe(true);
+    });
+
     it('rejects more than 20 asset pairs', () => {
         const pairs = Array.from({ length: 21 }, () => ({
             base: nativeAsset,
