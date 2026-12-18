@@ -158,6 +158,10 @@ Refreshes expired access tokens with cross-region support.
 - New JWT token generation
 - Token consistency verification
 
+**Refresh token races**: refresh tokens are single-use. Concurrent requests in the same function instance that carry the same refresh token share one upstream refresh and receive the same result. A provider rejection of the token (`Invalid Refresh Token`, `Refresh Token Not Found`, `Refresh Token Already Used`, `Token expired`) is final and returns `401 REFRESH_FAILED` without trying other regions, since a lagging region could otherwise issue a session from a spent token. Transport or region errors still fall through to the next region. Coalescing is per instance only; concurrent requests that land on different instances are not coordinated, so clients should refresh once and reuse the rotated token.
+
+**Rollback**: no stored state changes. Reverting the commit restores the previous per-request refresh behavior.
+
 ### Health Check (`regional-health-check/index.ts`)
 
 Monitors regional Supabase instance health and availability.
@@ -238,6 +242,10 @@ https://<selected-region>.functions.supabase.co/functions/v1/regional-auth-sign-
 - `POST /router/regional-auth-sign-in`
 - `POST /router/regional-auth-sign-up`
 - `POST /router/regional-auth-token-refresh`
+
+**Health probes**: before routing, the router probes each region's `regional-health-check` with `?region={region}` and treats the region as healthy only if that region appears in `healthyRegions`. Each probe is bounded by `REGION_HEALTH_PROBE_TIMEOUT_MS` (default `2000`); invalid values fall back to the default. A non-2xx status, malformed body, timeout, or network error marks only that region unhealthy.
+
+**Endpoint ordering**: healthy regions come first, then the detected region, then lower `priority` values, then region name (ascending). The order is the same regardless of the order regions are configured in.
 
 **Info endpoint** (get the routing decision without forwarding): triggered when `pathSegments[2] === 'info'` (i.e. a third path segment after `/router/{service}`) or when the query string includes `?info=true`, e.g.:
 ```

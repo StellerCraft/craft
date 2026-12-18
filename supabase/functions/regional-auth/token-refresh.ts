@@ -15,6 +15,13 @@ import {
   verifyRegionalJWT,
   type RegionalAuthContext,
 } from './auth-utils.ts';
+import { createRefreshCoalescer, isRefreshTokenRejection } from './refresh-coalescing.ts';
+
+const REFRESH_FAILED_MESSAGE =
+  'Token refresh failed in all regions. Refresh token may be invalid or expired.';
+
+/** Shares one upstream refresh among concurrent requests carrying the same token. */
+const refreshCoalescer = createRefreshCoalescer();
 
 interface RefreshRequest {
   refreshToken: string;
@@ -97,22 +104,22 @@ async function refreshTokenWithFallback(
         };
       }
 
-      // If token not found or invalid, continue to next region
-      if (
-        result.error?.includes('Invalid Refresh Token') ||
-        result.error?.includes('Token expired')
-      ) {
-        continue;
+      // The provider rejected the token itself. It was either already rotated
+      // or revoked, and other regions may lag that rotation. Retrying them
+      // could mint a session from a spent token, so stop here.
+      if (isRefreshTokenRejection(result.error)) {
+        return { success: false, error: REFRESH_FAILED_MESSAGE };
       }
+
+      // Transport or region error: try the next region
     } catch (error) {
       console.warn(`Token refresh attempt failed in region ${region}:`, error);
-      continue;
     }
   }
 
   return {
     success: false,
-    error: 'Token refresh failed in all regions. Refresh token may be invalid or expired.',
+    error: REFRESH_FAILED_MESSAGE,
   };
 }
 
@@ -163,9 +170,9 @@ async function handleRefresh(req: Request): Promise<Response> {
     }
 
     // Attempt token refresh with regional fallback
-    const refreshResult = await refreshTokenWithFallback(
-      body.refreshToken,
-      body.region || detectedRegion
+    // Concurrent requests with the same single-use token share one refresh
+    const refreshResult = await refreshCoalescer.run(body.refreshToken, () =>
+      refreshTokenWithFallback(body.refreshToken, body.region || detectedRegion)
     );
 
     if (!refreshResult.success) {
