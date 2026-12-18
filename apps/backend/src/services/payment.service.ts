@@ -264,22 +264,39 @@ export class PaymentService {
         switch (event.type) {
             case 'checkout.session.completed': {
                 const session = event.data.object as any;
-                const userId = session.metadata.user_id;
+                // Replayed checkouts can arrive without a metadata object. Read
+                // it defensively so a malformed event is skipped instead of
+                // throwing and being sent back to the DLQ on every replay.
+                const userId = session?.metadata?.user_id;
 
                 if (!userId) {
                     console.error('No user_id in session metadata');
                     return;
                 }
 
+                // One-off checkout sessions carry no subscription. Replaying
+                // their checkout.session.completed event must be a no-op, not
+                // a failed subscriptions.retrieve(null) call.
+                if (typeof session.subscription !== 'string' || session.subscription.length === 0) {
+                    console.warn(`Checkout session ${session?.id ?? 'unknown'} has no subscription; skipping`);
+                    return;
+                }
+
                 // Get subscription
                 const subscription = await stripe.subscriptions.retrieve(
-                    session.subscription as string
+                    session.subscription
                 );
 
+                // A subscription without items or a price cannot be mapped to a
+                // tier; leave the profile untouched instead of throwing.
+                const priceId = subscription?.items?.data?.[0]?.price?.id;
+                if (!priceId) {
+                    console.warn(`Subscription ${session.subscription} has no price; skipping tier update`);
+                    return;
+                }
+
                 // Determine tier from price
-                const tier = this.getTierFromPrice(
-                    subscription.items.data[0].price.id
-                );
+                const tier = this.getTierFromPrice(priceId);
 
                 // Update profile
                 await supabase
