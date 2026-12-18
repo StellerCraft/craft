@@ -48,7 +48,7 @@ Integration tests verify RLS enforcement across every protected table. Coverage 
 | `deployments`          | ✅           | SELECT, INSERT, UPDATE, DELETE (own rows only)      | Full CRUD covered. ✅                                                                      |
 | `deployment_logs`      | ✅           | SELECT (own deployments), INSERT `WITH CHECK (true)`| ⚠️ **FINDING F-1**: INSERT allows any authed user to write logs for any deployment_id.    |
 | `customization_drafts` | ✅           | SELECT, INSERT, UPDATE, DELETE (own rows only)      | Full CRUD covered. ✅                                                                      |
-| `deployment_analytics` | ✅           | SELECT (own deployments), INSERT `WITH CHECK (true)`| ⚠️ **FINDING F-2**: INSERT allows any authed user to write metrics for any deployment_id. |
+| `deployment_analytics` | ✅           | SELECT, INSERT (own deployments)                    | F-2 resolved in migration 041: INSERT is scoped to the deployment owner. ✅                |
 | `templates`            | ✅           | SELECT (active only), ALL (service_role only)       | Intentionally public read. Service-role write is correct. ✅                               |
 | `github_vercel_deployments` | ✅      | SELECT (all authenticated), ALL (service_role)      | Intentionally public within authed session — no per-user filter on SELECT. ✅              |
 | `deployment_updates`   | ✅           | ALL (own rows via `user_id`)                        | Full CRUD protected. Per-user isolation enforced. ✅                                       |
@@ -80,11 +80,15 @@ CREATE POLICY "Users can insert logs for own deployments" ON deployment_logs
 
 ---
 
-### F-2 — `deployment_analytics`: overly-permissive INSERT
+### F-2 — `deployment_analytics`: overly-permissive INSERT (resolved, migration 041)
 
-**Policy**: `"System can insert analytics"` — `WITH CHECK (true)`
+**Policy (before)**: `"System can insert analytics"` — `WITH CHECK (true)`
 
-Same risk and recommendation as F-1. All analytics writes are server-side via service_role.
+Any anon or authenticated caller could write metrics for any deployment_id.
+
+**Fix**: migration `20260926000041_deployment_analytics_insert_ownership.sql` replaces the policy with `"Users can insert analytics for own deployments"` (ownership check, mirroring SELECT). System-generated metrics (uptime checks from the cron health-check, which has no user session) are written by `AnalyticsService` through the service_role client, which bypasses RLS.
+
+**Operational note**: `SUPABASE_SERVICE_ROLE_KEY` must be set wherever `AnalyticsService.recordUptimeCheck` / `recordPageView` / `recordTransactionCount` run. Without it those calls throw instead of writing.
 
 ---
 
@@ -138,7 +142,7 @@ User identity: `auth.uid()` compared to the row's primary key (`id`, which mirro
 | Policy name                                    | Op     | Expression                                                                 |
 |------------------------------------------------|--------|----------------------------------------------------------------------------|
 | Users can view analytics for own deployments   | SELECT | `deployment_id IN (SELECT id FROM deployments WHERE user_id = auth.uid())` |
-| System can insert analytics ⚠️                 | INSERT | `true`                                                                     |
+| Users can insert analytics for own deployments | INSERT | `deployment_id IN (SELECT id FROM deployments WHERE user_id = auth.uid())` |
 
 ---
 

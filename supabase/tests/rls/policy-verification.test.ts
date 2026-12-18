@@ -99,6 +99,10 @@ const policy = {
     makeAnalyticsSelect: (table: Row[]) => (row: Row, uid: Uid) =>
         ownedDeploymentIds(table, uid).includes(row.deployment_id as string),
 
+    // deployment_analytics INSERT — migration 041 (replaces WITH CHECK (true))
+    makeAnalyticsInsert: (table: Row[]) => (row: Row, uid: Uid) =>
+        ownedDeploymentIds(table, uid).includes(row.deployment_id as string),
+
     // customization_drafts
     drafts_select: (row: Row, uid: Uid) => uid !== null && uid === row.user_id,
     drafts_insert: (row: Row, uid: Uid) => uid !== null && uid === row.user_id,
@@ -196,6 +200,36 @@ describe('RLS: cross-table isolation (indirect-join policies)', () => {
     it('anon cannot read any logs or analytics', () => {
         expect(evaluate(logsSelect,      { deployment_id: DEP_A1 }, auth.anon)).toBe(false);
         expect(evaluate(analyticsSelect, { deployment_id: DEP_A1 }, auth.anon)).toBe(false);
+    });
+});
+
+describe('RLS: deployment_analytics INSERT ownership (migration 041)', () => {
+    const table = makeDeploymentsTable([
+        { id: DEP_A1, user_id: USER_A },
+        { id: DEP_A2, user_id: USER_A },
+        { id: DEP_B1, user_id: USER_B },
+    ]);
+    const analyticsInsert = policy.makeAnalyticsInsert(table);
+
+    it('owner can insert analytics for own deployment', () => {
+        expect(evaluate(analyticsInsert, { deployment_id: DEP_A1 }, auth.userA)).toBe(true);
+    });
+
+    it('authenticated user cannot insert analytics for another user deployment', () => {
+        expect(evaluate(analyticsInsert, { deployment_id: DEP_B1 }, auth.userA)).toBe(false);
+        expect(evaluate(analyticsInsert, { deployment_id: DEP_A1 }, auth.userB)).toBe(false);
+    });
+
+    it('authenticated user cannot insert analytics for an unknown deployment_id', () => {
+        expect(evaluate(analyticsInsert, { deployment_id: 'dep-missing' }, auth.userA)).toBe(false);
+    });
+
+    it('anon cannot insert analytics', () => {
+        expect(evaluate(analyticsInsert, { deployment_id: DEP_A1 }, auth.anon)).toBe(false);
+    });
+
+    it('service_role can insert analytics for any deployment (system metrics)', () => {
+        expect(evaluate(analyticsInsert, { deployment_id: DEP_B1 }, auth.serviceRole)).toBe(true);
     });
 });
 

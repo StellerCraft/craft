@@ -2,6 +2,7 @@ import { serve } from 'https://deno.land/std@0.208.0/http/server.ts';
 import { SUPPORTED_REGIONS } from '../_shared/regions.ts';
 import { getRegionalSupabaseAdmin } from '../regional-auth/auth-utils.ts';
 import { repairUserStateConsistency } from '../regional-auth/consistency-validators.ts';
+import { loadPendingSignupRepairs } from './pending-repairs.ts';
 
 serve(async (req: Request) => {
   if (req.method !== 'POST') {
@@ -20,13 +21,7 @@ serve(async (req: Request) => {
 
   for (const region of SUPPORTED_REGIONS) {
     const admin = getRegionalSupabaseAdmin(region);
-    const { data: records, error } = await admin
-      .from('auth_audit_logs')
-      .select('id, user_id, region, details')
-      .eq('event_type', 'failure')
-      .contains('details', { syncStatus: 'pending' })
-      .not('user_id', 'is', null)
-      .limit(100);
+    const { data: records, error } = await loadPendingSignupRepairs(admin);
 
     if (error) {
       failedRegions.push(region);
