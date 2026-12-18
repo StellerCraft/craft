@@ -155,7 +155,13 @@ export function StellarConfigPanel({
                             Switch to <strong>mainnet</strong> only when deploying to production.
                         </HelpText>
                     </label>
-                    <div className="flex gap-3" role="radiogroup" aria-label="Stellar network">
+                    <div
+                        className="flex gap-3"
+                        role="radiogroup"
+                        aria-label="Stellar network"
+                        aria-invalid={!!errors.get('network') || undefined}
+                        aria-describedby={errors.get('network') ? 'stellar-network-error' : undefined}
+                    >
                         {(['testnet', 'mainnet'] as const).map((net) => (
                             <label
                                 key={net}
@@ -177,7 +183,9 @@ export function StellarConfigPanel({
                             </label>
                         ))}
                     </div>
-                    {errors.get('network') && <FieldError>{errors.get('network')}</FieldError>}
+                    {errors.get('network') && (
+                        <FieldError id="stellar-network-error">{errors.get('network')}</FieldError>
+                    )}
                 </div>
             </ConfigSection>
 
@@ -268,9 +276,9 @@ function HelpText({ children }: { children: React.ReactNode }) {
     return <p className="mt-1 text-xs text-on-surface-variant/70">{children}</p>;
 }
 
-function FieldError({ children }: { children: React.ReactNode }) {
+function FieldError({ id, children }: { id?: string; children: React.ReactNode }) {
     return (
-        <p role="alert" className="text-xs text-error mt-1">
+        <p id={id} role="alert" className="text-xs text-error mt-1">
             {children}
         </p>
     );
@@ -437,11 +445,12 @@ function AssetFields({ label, prefix, asset, onChange, errors }: AssetFieldsProp
                             onChange={(e) => onChange('code', e.target.value)}
                             placeholder={asset.type === 'credit_alphanum4' ? 'e.g. USDC' : 'e.g. LONGCODE'}
                             aria-invalid={!!codeError}
+                            aria-describedby={codeError ? `${prefix}-code-error` : undefined}
                             className={`rounded-lg border px-3 py-2 text-sm bg-surface-container-low text-on-surface placeholder:text-on-surface-variant/40 focus:outline-none focus:ring-2 focus:ring-primary/50 ${
                                 codeError ? 'border-error' : 'border-outline-variant/30'
                             }`}
                         />
-                        {codeError && <FieldError>{codeError}</FieldError>}
+                        {codeError && <FieldError id={`${prefix}-code-error`}>{codeError}</FieldError>}
                     </div>
                     <div className="flex flex-col gap-1.5">
                         <label htmlFor={`${prefix}-issuer`} className="text-xs text-on-surface-variant">
@@ -455,11 +464,12 @@ function AssetFields({ label, prefix, asset, onChange, errors }: AssetFieldsProp
                             onChange={(e) => onChange('issuer', e.target.value)}
                             placeholder="G…"
                             aria-invalid={!!issuerError}
+                            aria-describedby={issuerError ? `${prefix}-issuer-error` : undefined}
                             className={`rounded-lg border px-3 py-2 text-sm font-mono bg-surface-container-low text-on-surface placeholder:text-on-surface-variant/40 focus:outline-none focus:ring-2 focus:ring-primary/50 ${
                                 issuerError ? 'border-error' : 'border-outline-variant/30'
                             }`}
                         />
-                        {issuerError && <FieldError>{issuerError}</FieldError>}
+                        {issuerError && <FieldError id={`${prefix}-issuer-error`}>{issuerError}</FieldError>}
                     </div>
                 </>
             )}
@@ -501,8 +511,9 @@ function ContractAddressList({ addresses, onSet, onRemove, errors }: ContractAdd
 
     return (
         <div className="flex flex-col gap-3">
-            {entries.map(([key, value]) => {
+            {entries.map(([key, value], index) => {
                 const fieldError = errors.get(`contractAddresses.${key}`);
+                const errorId = `contract-address-error-${index}`;
                 return (
                     <div key={key} className="flex items-start gap-2">
                         <div className="flex-1 flex flex-col gap-1">
@@ -513,11 +524,12 @@ function ContractAddressList({ addresses, onSet, onRemove, errors }: ContractAdd
                                 onChange={(e) => onSet(key, e.target.value)}
                                 aria-label={`Contract address for ${key}`}
                                 aria-invalid={!!fieldError}
+                                aria-describedby={fieldError ? errorId : undefined}
                                 className={`w-full rounded-lg border px-3 py-2 text-sm font-mono bg-surface-container-low text-on-surface focus:outline-none focus:ring-2 focus:ring-primary/50 ${
                                     fieldError ? 'border-error' : 'border-outline-variant/30'
                                 }`}
                             />
-                            {fieldError && <FieldError>{fieldError}</FieldError>}
+                            {fieldError && <FieldError id={errorId}>{fieldError}</FieldError>}
                         </div>
                         <button
                             type="button"
@@ -541,6 +553,8 @@ function ContractAddressList({ addresses, onSet, onRemove, errors }: ContractAdd
                         onChange={(e) => { setNewKey(e.target.value); setAddError(''); }}
                         placeholder="Contract name (e.g. amm)"
                         aria-label="New contract name"
+                        aria-invalid={!!addError || undefined}
+                        aria-describedby={addError ? 'contract-add-error' : undefined}
                         className="flex-1 rounded-lg border border-outline-variant/30 px-3 py-2 text-sm bg-surface-container-low text-on-surface placeholder:text-on-surface-variant/40 focus:outline-none focus:ring-2 focus:ring-primary/50"
                     />
                     <input
@@ -559,7 +573,7 @@ function ContractAddressList({ addresses, onSet, onRemove, errors }: ContractAdd
                         Add
                     </button>
                 </div>
-                {addError && <FieldError>{addError}</FieldError>}
+                {addError && <FieldError id="contract-add-error">{addError}</FieldError>}
             </div>
         </div>
     );

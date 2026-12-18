@@ -81,7 +81,7 @@ export function PreviewWorkspace({
         return (
           <ErrorState
             title="Preview Failed"
-            description={error || 'Unable to load preview'}
+            message={error || 'Unable to load preview'}
             onRetry={handleRetry}
           />
         );

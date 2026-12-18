@@ -11,6 +11,24 @@ import type {
     CustomizationConfig
 } from '@craft/types';
 
+// Statuses the deployments table CHECK constraint actually persists. 'validating' and
+// 'signing' exist in the shared union but are never written, so they are treated as malformed.
+type PersistedDeploymentStatus = Exclude<DeploymentStatusType, 'validating' | 'signing'>;
+
+const PERSISTED_DEPLOYMENT_STATUSES: readonly PersistedDeploymentStatus[] = [
+    'pending',
+    'generating',
+    'creating_repo',
+    'pushing_code',
+    'deploying',
+    'completed',
+    'failed',
+];
+
+function isPersistedDeploymentStatus(value: string): value is PersistedDeploymentStatus {
+    return (PERSISTED_DEPLOYMENT_STATUSES as readonly string[]).includes(value);
+}
+
 export class DeploymentService {
     async createDeployment(request: DeploymentRequest): Promise<DeploymentResult> {
         const supabase = createClient();
@@ -195,8 +213,9 @@ export class DeploymentService {
 
         // Build status detail based on current status
         const statusDetail = this.buildStatusDetail(
-            deployment.status as DeploymentStatusType,
-            deployment.error_message
+            deployment.status,
+            deployment.error_message,
+            deployment.deployment_url
         );
 
         return {
@@ -220,40 +239,31 @@ export class DeploymentService {
      * This provides progress metadata for UI consumers.
      */
     private buildStatusDetail(
-        status: DeploymentStatusType,
-        errorMessage: string | null
+        status: string,
+        errorMessage: string | null,
+        deploymentUrl: string | null
     ): DeploymentStatus {
-        if (status === 'completed') {
-            return { stage: 'completed', url: '' }; // URL will be filled by caller
+        if (!isPersistedDeploymentStatus(status)) {
+            // Malformed/unknown persisted value: never guess a stage or echo raw DB data.
+            return { stage: 'failed', error: 'Deployment status is unavailable' };
         }
 
-        if (status === 'failed') {
-            return { stage: 'failed', error: errorMessage || 'Deployment failed' };
+        switch (status) {
+            case 'completed':
+                return { stage: 'completed', url: deploymentUrl ?? '' };
+            case 'failed':
+                return { stage: 'failed', error: errorMessage || 'Deployment failed' };
+            case 'pending':
+                return { stage: 'pending', progress: 0 };
+            case 'generating':
+                return { stage: 'generating', progress: 20 };
+            case 'creating_repo':
+                return { stage: 'creating_repo', progress: 40 };
+            case 'pushing_code':
+                return { stage: 'pushing_code', progress: 60 };
+            case 'deploying':
+                return { stage: 'deploying', progress: 80 };
         }
-
-        // Map internal status to DeploymentStatus stage
-        const stageMap: Record<string, DeploymentStatus['stage']> = {
-            generating: 'generating',
-            creating_repo: 'creating_repo',
-            pushing_code: 'pushing_code',
-            deploying: 'deploying_vercel',
-        };
-
-        const progressMap: Record<string, number> = {
-            pending: 0,
-            generating: 20,
-            creating_repo: 40,
-            pushing_code: 60,
-            deploying: 80,
-        };
-
-        const stage = stageMap[status] || 'generating';
-        const progress = progressMap[status] || 0;
-
-        return {
-            stage,
-            progress,
-        } as DeploymentStatus;
     }
 
     /**

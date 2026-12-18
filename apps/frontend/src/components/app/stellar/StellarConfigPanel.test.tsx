@@ -176,3 +176,68 @@ describe('StellarConfigPanel - Connection Status Re-validation', () => {
         expect(getConnectionStatus).toHaveBeenCalledTimes(2);
     });
 });
+
+function renderPanel(form: StellarConfigFormReturn) {
+    return render(
+        <StellarConfigPanel
+            form={form}
+            onSubmit={vi.fn()}
+            getConnectionStatus={vi.fn().mockResolvedValue({ stellar: true })}
+            initialConnected={true}
+        />,
+    );
+}
+
+function describedByText(el: HTMLElement): string | null {
+    const id = el.getAttribute('aria-describedby');
+    return id ? document.getElementById(id)?.textContent ?? null : null;
+}
+
+describe('StellarConfigPanel - ARIA error associations', () => {
+    const baseState = {
+        network: 'testnet' as const,
+        horizonUrl: 'https://horizon-testnet.stellar.org',
+        sorobanRpcUrl: '',
+        assetPairs: [],
+        contractAddresses: {},
+    };
+
+    it('links network and asset field errors to their controls via aria-describedby', () => {
+        const pair = {
+            base: { code: '', issuer: '', type: 'credit_alphanum4' as const },
+            counter: { code: 'USDC', issuer: 'bad', type: 'credit_alphanum4' as const },
+        };
+        const errors = new Map<string, string>([
+            ['network', 'Pick a network'],
+            ['assetPairs.0.base.code', 'Asset code is required'],
+            ['assetPairs.0.counter.issuer', 'Invalid issuer'],
+        ]);
+
+        renderPanel(createMockForm({ state: { ...baseState, assetPairs: [pair] }, errors }));
+
+        const radiogroup = screen.getByRole('radiogroup', { name: 'Stellar network' });
+        expect(radiogroup.getAttribute('aria-invalid')).toBe('true');
+        expect(describedByText(radiogroup)).toBe('Pick a network');
+
+        const baseCode = document.getElementById('assetPairs.0.base-code') as HTMLInputElement;
+        expect(baseCode.getAttribute('aria-invalid')).toBe('true');
+        expect(describedByText(baseCode)).toBe('Asset code is required');
+    });
+
+    it('omits aria-describedby on fields without errors', () => {
+        renderPanel(createMockForm({ state: { ...baseState, contractAddresses: { amm: 'CABC' } } }));
+
+        expect(screen.getByRole('radiogroup', { name: 'Stellar network' }).hasAttribute('aria-describedby')).toBe(false);
+        expect(screen.getByLabelText('Contract address for amm').hasAttribute('aria-describedby')).toBe(false);
+    });
+
+    it('links contract address errors to their inputs', () => {
+        const errors = new Map<string, string>([['contractAddresses.amm', 'Invalid contract address']]);
+
+        renderPanel(createMockForm({ state: { ...baseState, contractAddresses: { amm: 'CABC' } }, errors }));
+
+        const input = screen.getByLabelText('Contract address for amm');
+        expect(input.getAttribute('aria-invalid')).toBe('true');
+        expect(describedByText(input)).toBe('Invalid contract address');
+    });
+});
