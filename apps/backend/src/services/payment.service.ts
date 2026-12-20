@@ -5,6 +5,7 @@ import { createClient } from '@/lib/supabase/server';
 import { acquireAdvisoryLock, releaseAdvisoryLock } from '@/lib/supabase/supabase-lock';
 import { paymentIdempotencyService } from './payment-idempotency.service';
 import { invoiceDeliveryService } from './invoice-delivery.service';
+import { createHash } from 'crypto';
 
 import type {
     CheckoutSession,
@@ -21,6 +22,57 @@ export class CheckoutLockError extends Error {
         super('Checkout already in progress for this user');
         this.name = 'CheckoutLockError';
     }
+}
+
+/** Thrown when checkout input fails validation. Message is safe to return to clients. */
+export class CheckoutValidationError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'CheckoutValidationError';
+    }
+}
+
+/** Thrown when checkout cannot be completed. Message is sanitized (no provider internals). */
+export class CheckoutError extends Error {
+    constructor(message = 'Unable to create checkout session') {
+        super(message);
+        this.name = 'CheckoutError';
+    }
+}
+
+interface CachedCheckoutResponse {
+    sessionId: string;
+    url: string;
+    createdAt: string;
+}
+
+function normalizeUrl(url: string | undefined, fallback: string): string {
+    const candidate = (url ?? '').trim();
+    if (!candidate) {
+        return fallback;
+    }
+    try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            return fallback;
+        }
+        // Normalize: drop hash, keep origin + pathname + search
+        return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+    } catch {
+        return fallback;
+    }
+}
+
+function deriveCheckoutIdempotencyKey(
+    userId: string,
+    priceId: string,
+    successUrl: string,
+    cancelUrl: string
+): string {
+    const digest = createHash('sha256')
+        .update(JSON.stringify([userId, priceId, successUrl, cancelUrl]))
+        .digest('hex');
+    return `checkout_session_${digest}`;
 }
 
 /**
@@ -56,6 +108,21 @@ export class PaymentService {
         successUrl?: string,
         cancelUrl?: string
     ): Promise<CheckoutSession> {
+        // Validate input before acquiring any lock or calling Stripe
+        if (typeof userId !== 'string' || !userId.trim()) {
+            throw new CheckoutValidationError('Invalid user identifier');
+        }
+        if (typeof priceId !== 'string' || !priceId.trim()) {
+            throw new CheckoutValidationError('Invalid price identifier');
+        }
+
+        const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? '';
+        const normalizedSuccessUrl = normalizeUrl(
+            successUrl,
+            `${appUrl}/dashboard?session_id={CHECKOUT_SESSION_ID}`
+        );
+        const normalizedCancelUrl = normalizeUrl(cancelUrl, `${appUrl}/pricing`);
+
         const lockKey = `payment_checkout_${userId}`;
         const acquired = await acquireAdvisoryLock(lockKey, CHECKOUT_LOCK_TIMEOUT_MS);
         if (!acquired) {
@@ -63,7 +130,12 @@ export class PaymentService {
         }
 
         try {
-            return await this._createCheckoutSessionInner(userId, priceId, successUrl, cancelUrl);
+            return await this._createCheckoutSessionInner(
+                userId,
+                priceId,
+                normalizedSuccessUrl,
+                normalizedCancelUrl
+            );
         } finally {
             await releaseAdvisoryLock(lockKey);
         }
@@ -72,92 +144,123 @@ export class PaymentService {
     private async _createCheckoutSessionInner(
         userId: string,
         priceId: string,
-        successUrl?: string,
-        cancelUrl?: string
+        successUrl: string,
+        cancelUrl: string
     ): Promise<CheckoutSession> {
-        const supabase = createClient();
-
-        // Generate idempotency key for this operation
-        const idempotencyKey = await paymentIdempotencyService.generateKey(
+        // Deterministic idempotency key derived from the request parameters so
+        // retries of the same checkout return the cached session instead of
+        // creating a duplicate Stripe session.
+        const idempotencyKey = deriveCheckoutIdempotencyKey(
             userId,
-            'checkout_session'
+            priceId,
+            successUrl,
+            cancelUrl
         );
 
-        // Get or create Stripe customer
-        const { data: profile } = await supabase
-            .from('profiles')
-            .select('stripe_customer_id')
-            .eq('id', userId)
-            .single();
-
-        let customerId = profile?.stripe_customer_id;
-
-        if (!customerId) {
-            // Get user email
-            const {
-                data: { user },
-            } = await supabase.auth.getUser();
-
-            if (!user?.email) {
-                throw new Error('User email not found');
-            }
-
-            // Create Stripe customer
-            const customer = await stripe.customers.create({
-                email: user.email,
-                metadata: {
-                    supabase_user_id: userId,
-                },
-            });
-
-            customerId = customer.id;
-
-            // Update profile with customer ID
-            await supabase
-                .from('profiles')
-                .update({ stripe_customer_id: customerId })
-                .eq('id', userId);
+        // Check the idempotency store before doing any work
+        const cached = await paymentIdempotencyService.getResponse<CachedCheckoutResponse>(
+            idempotencyKey
+        );
+        if (cached?.sessionId && cached?.url) {
+            return {
+                sessionId: cached.sessionId,
+                url: cached.url,
+            };
         }
 
-        // Build automatic tax params based on environment configuration
-        const taxConfig = getTaxConfiguration();
-        const taxParams = buildCheckoutTaxParams(taxConfig);
+        try {
+            const supabase = createClient();
 
-        // Create checkout session with idempotency key
-        const session = await stripe.checkout.sessions.create(
-            {
-                customer: customerId,
-                mode: 'subscription',
-                payment_method_types: ['card'],
-                line_items: [
-                    {
-                        price: priceId,
-                        quantity: 1,
+            // Get or create Stripe customer
+            const { data: profile } = await supabase
+                .from('profiles')
+                .select('stripe_customer_id')
+                .eq('id', userId)
+                .single();
+
+            let customerId = profile?.stripe_customer_id;
+
+            if (!customerId) {
+                // Get user email
+                const {
+                    data: { user },
+                } = await supabase.auth.getUser();
+
+                if (!user?.email) {
+                    throw new CheckoutError('User email not found');
+                }
+
+                // Create Stripe customer
+                const customer = await stripe.customers.create({
+                    email: user.email,
+                    metadata: {
+                        supabase_user_id: userId,
                     },
-                ],
-                success_url: successUrl ?? `${process.env.NEXT_PUBLIC_APP_URL}/dashboard?session_id={CHECKOUT_SESSION_ID}`,
-                cancel_url: cancelUrl ?? `${process.env.NEXT_PUBLIC_APP_URL}/pricing`,
-                metadata: {
-                    user_id: userId,
-                },
-                ...taxParams,
-            },
-            {
-                idempotencyKey,
+                });
+
+                customerId = customer.id;
+
+                // Update profile with customer ID
+                await supabase
+                    .from('profiles')
+                    .update({ stripe_customer_id: customerId })
+                    .eq('id', userId);
             }
-        );
 
-        // Store the response for future retry scenarios
-        await paymentIdempotencyService.storeResponse(idempotencyKey, {
-            sessionId: session.id,
-            url: session.url,
-            createdAt: new Date().toISOString(),
-        });
+            // Build automatic tax params based on environment configuration
+            const taxConfig = getTaxConfiguration();
+            const taxParams = buildCheckoutTaxParams(taxConfig);
 
-        return {
-            sessionId: session.id,
-            url: session.url!,
-        };
+            // Create checkout session with idempotency key
+            const session = await stripe.checkout.sessions.create(
+                {
+                    customer: customerId,
+                    mode: 'subscription',
+                    payment_method_types: ['card'],
+                    line_items: [
+                        {
+                            price: priceId,
+                            quantity: 1,
+                        },
+                    ],
+                    success_url: successUrl,
+                    cancel_url: cancelUrl,
+                    metadata: {
+                        user_id: userId,
+                    },
+                    ...taxParams,
+                },
+                {
+                    idempotencyKey,
+                }
+            );
+
+            if (!session.id || !session.url) {
+                throw new CheckoutError('Checkout session could not be created');
+            }
+
+            // Store the response for future retry scenarios
+            await paymentIdempotencyService.storeResponse(idempotencyKey, {
+                sessionId: session.id,
+                url: session.url,
+                createdAt: new Date().toISOString(),
+            });
+
+            return {
+                sessionId: session.id,
+                url: session.url,
+            };
+        } catch (err) {
+            // Never leak Stripe internals or secrets to callers/logs
+            if (err instanceof CheckoutError || err instanceof CheckoutValidationError) {
+                throw err;
+            }
+            console.error('Checkout session creation failed', {
+                userId,
+                errorName: err instanceof Error ? err.name : 'UnknownError',
+            });
+            throw new CheckoutError();
+        }
     }
 
     /**
@@ -264,22 +367,39 @@ export class PaymentService {
         switch (event.type) {
             case 'checkout.session.completed': {
                 const session = event.data.object as any;
-                const userId = session.metadata.user_id;
+                // Replayed checkouts can arrive without a metadata object. Read
+                // it defensively so a malformed event is skipped instead of
+                // throwing and being sent back to the DLQ on every replay.
+                const userId = session?.metadata?.user_id;
 
                 if (!userId) {
                     console.error('No user_id in session metadata');
                     return;
                 }
 
+                // One-off checkout sessions carry no subscription. Replaying
+                // their checkout.session.completed event must be a no-op, not
+                // a failed subscriptions.retrieve(null) call.
+                if (typeof session.subscription !== 'string' || session.subscription.length === 0) {
+                    console.warn(`Checkout session ${session?.id ?? 'unknown'} has no subscription; skipping`);
+                    return;
+                }
+
                 // Get subscription
                 const subscription = await stripe.subscriptions.retrieve(
-                    session.subscription as string
+                    session.subscription
                 );
 
+                // A subscription without items or a price cannot be mapped to a
+                // tier; leave the profile untouched instead of throwing.
+                const priceId = subscription?.items?.data?.[0]?.price?.id;
+                if (!priceId) {
+                    console.warn(`Subscription ${session.subscription} has no price; skipping tier update`);
+                    return;
+                }
+
                 // Determine tier from price
-                const tier = this.getTierFromPrice(
-                    subscription.items.data[0].price.id
-                );
+                const tier = this.getTierFromPrice(priceId);
 
                 // Update profile
                 await supabase

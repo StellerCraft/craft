@@ -34,8 +34,12 @@ export type VercelErrorCode =
     | 'AUTH_FAILED'
     | 'RATE_LIMITED'
     | 'NETWORK_ERROR'
+    | 'TIMEOUT'
     | 'PROJECT_EXISTS'
     | 'DOMAIN_EXISTS'
+    | 'DOMAIN_ALREADY_EXISTS'
+    | 'DOMAIN_NOT_FOUND'
+    | 'INVALID_DOMAIN'
     | 'UNKNOWN';
 
 // ── Domain / certificate types ────────────────────────────────────────────────
@@ -65,6 +69,56 @@ export class VercelApiError extends Error {
         super(message);
         this.name = 'VercelApiError';
     }
+
+    /** True when the operation may succeed if retried (network/timeout/rate limit). */
+    get retryable(): boolean {
+        return (
+            this.code === 'NETWORK_ERROR' ||
+            this.code === 'TIMEOUT' ||
+            this.code === 'RATE_LIMITED'
+        );
+    }
+}
+
+// ── Domain normalization ──────────────────────────────────────────────────────
+
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const DOMAIN_MAX_LENGTH = 253;
+
+/**
+ * Normalize a user-supplied domain into a canonical lowercase hostname.
+ * Strips whitespace, a leading protocol, path/query/fragment, trailing dots
+ * and a trailing port. Returns null when the input is empty or malformed.
+ */
+export function normalizeDomain(input: unknown): string | null {
+    if (typeof input !== 'string') return null;
+
+    let value = input.trim().toLowerCase();
+    if (!value) return null;
+
+    // Strip protocol (http://, https://, //)
+    value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/^\/\//, '');
+    // Strip path, query, fragment
+    value = value.split(/[/?#]/, 1)[0] ?? '';
+    // Strip credentials if present (user:pass@host)
+    const atIndex = value.lastIndexOf('@');
+    if (atIndex !== -1) value = value.slice(atIndex + 1);
+    // Strip port
+    value = value.replace(/:\d+$/, '');
+    // Strip trailing dot(s)
+    value = value.replace(/\.+$/, '');
+
+    if (!value || value.length > DOMAIN_MAX_LENGTH) return null;
+
+    const labels = value.split('.');
+    if (labels.length < 2) return null;
+    if (labels.some((label) => !DOMAIN_LABEL_RE.test(label))) return null;
+
+    // Reject all-numeric TLDs (not a valid hostname)
+    const tld = labels[labels.length - 1];
+    if (/^\d+$/.test(tld)) return null;
+
+    return value;
 }
 
 // ── Request / response types ──────────────────────────────────────────────────
@@ -237,6 +291,9 @@ interface FetchLike {
 }
 
 export class VercelService {
+    /** In-flight domain submissions keyed by normalized domain. */
+    private readonly inFlightDomains = new Map<string, Promise<AddDomainResult>>();
+
     constructor(private readonly _fetch: FetchLike = fetch) {}
 
     private get token(): string {
@@ -282,9 +339,16 @@ export class VercelService {
                 headers: { ...headers, ...(init.headers ?? {}) },
             });
         } catch (err: unknown) {
+            const isAbort =
+                (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) ||
+                (err as { code?: string } | null)?.code === 'ETIMEDOUT';
             throw new VercelApiError(
-                err instanceof Error ? err.message : 'Network request failed',
-                'NETWORK_ERROR',
+                isAbort
+                    ? 'Vercel API request timed out'
+                    : err instanceof Error
+                        ? err.message
+                        : 'Network request failed',
+                isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
             );
         }
 
@@ -611,8 +675,35 @@ export class VercelService {
      * @returns Result with verification requirements or error details
      */
     async addDomain(request: AddDomainRequest): Promise<AddDomainResult> {
+        const normalized = normalizeDomain(request?.domain);
+        if (!normalized) {
+            return {
+                success: false,
+                domain: typeof request?.domain === 'string' ? request.domain : '',
+                error: 'Invalid domain name',
+                errorCode: 'INVALID_DOMAIN',
+            };
+        }
+
+        // Coalesce repeated submissions for the same normalized domain.
+        const existing = this.inFlightDomains.get(normalized);
+        if (existing) {
+            return existing;
+        }
+
+        const pending = this.submitDomain(normalized, request).finally(() => {
+            this.inFlightDomains.delete(normalized);
+        });
+        this.inFlightDomains.set(normalized, pending);
+        return pending;
+    }
+
+    private async submitDomain(
+        normalizedDomain: string,
+        request: AddDomainRequest,
+    ): Promise<AddDomainResult> {
         const payload: Record<string, unknown> = {
-            name: request.domain,
+            name: normalizedDomain,
         };
 
         if (request.projectId) {
@@ -638,7 +729,7 @@ export class VercelService {
             }, {
                 status: 409,
                 code: 'DOMAIN_ALREADY_EXISTS',
-                message: `Domain "${request.domain}" already exists`,
+                message: `Domain "${normalizedDomain}" already exists`,
             });
 
             const verification = (data.verification as Array<Record<string, unknown>>)?.map((v) => ({
@@ -650,21 +741,30 @@ export class VercelService {
 
             return {
                 success: true,
-                domain: request.domain,
+                domain: normalizedDomain,
                 verification: verification?.length ? verification : undefined,
             };
         } catch (error: unknown) {
             if (error instanceof VercelApiError) {
+                // Deterministic, user-safe result for duplicate submissions.
+                if (error.code === 'DOMAIN_ALREADY_EXISTS' || error.code === 'DOMAIN_EXISTS') {
+                    return {
+                        success: false,
+                        domain: normalizedDomain,
+                        error: `Domain "${normalizedDomain}" is already registered`,
+                        errorCode: 'DOMAIN_ALREADY_EXISTS',
+                    };
+                }
                 return {
                     success: false,
-                    domain: request.domain,
+                    domain: normalizedDomain,
                     error: error.message,
                     errorCode: error.code,
                 };
             }
             return {
                 success: false,
-                domain: request.domain,
+                domain: normalizedDomain,
                 error: error instanceof Error ? error.message : 'Unknown error',
                 errorCode: 'UNKNOWN',
             };
@@ -795,6 +895,10 @@ export class VercelService {
         if (res.status === 429) {
             const retryAfterSec = parseInt(res.headers.get('Retry-After') ?? '0', 10);
             throw new VercelApiError(message, 'RATE_LIMITED', retryAfterSec * 1000);
+        }
+
+        if (res.status === 408 || res.status === 504) {
+            throw new VercelApiError(message, 'TIMEOUT');
         }
 
         throw new VercelApiError(message, 'UNKNOWN');

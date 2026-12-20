@@ -20,17 +20,118 @@ const DEFAULT_CONFIG: CustomizationConfig = {
     },
 };
 
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const STELLAR_NETWORKS = new Set(['testnet', 'mainnet', 'futurenet']);
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function pickString(value: unknown, fallback: string): string {
+    return typeof value === 'string' ? value : fallback;
+}
+
+function pickColor(value: unknown, fallback: string): string {
+    return typeof value === 'string' && HEX_COLOR_RE.test(value.trim())
+        ? value.trim()
+        : fallback;
+}
+
+function pickBoolean(value: unknown, fallback: boolean): boolean {
+    return typeof value === 'boolean' ? value : fallback;
+}
+
 /**
  * Deep-merge persisted JSONB with defaults so partial/stale drafts are always
  * safe to hand to the UI without crashing on missing fields.
+ *
+ * Malformed values (non-objects, wrong primitive types, invalid colors or
+ * unknown networks) are discarded in favour of the defaults so a stale or
+ * corrupted draft can never poison the preview.
  */
 export function normalizeDraftConfig(raw: unknown): CustomizationConfig {
-    const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
+    let parsed: unknown = raw;
+
+    // Persisted JSONB may arrive as a JSON string (e.g. legacy rows).
+    if (typeof parsed === 'string') {
+        try {
+            parsed = JSON.parse(parsed);
+        } catch {
+            parsed = null;
+        }
+    }
+
+    const src = isPlainObject(parsed) ? parsed : {};
+    const branding = isPlainObject(src.branding) ? src.branding : {};
+    const features = isPlainObject(src.features) ? src.features : {};
+    const stellar = isPlainObject(src.stellar) ? src.stellar : {};
+
+    const network = pickString(stellar.network, DEFAULT_CONFIG.stellar.network);
+
     return {
-        branding: { ...DEFAULT_CONFIG.branding, ...(src.branding ?? {}) },
-        features: { ...DEFAULT_CONFIG.features, ...(src.features ?? {}) },
-        stellar: { ...DEFAULT_CONFIG.stellar, ...(src.stellar ?? {}) },
+        branding: {
+            appName: pickString(branding.appName, DEFAULT_CONFIG.branding.appName),
+            primaryColor: pickColor(
+                branding.primaryColor,
+                DEFAULT_CONFIG.branding.primaryColor
+            ),
+            secondaryColor: pickColor(
+                branding.secondaryColor,
+                DEFAULT_CONFIG.branding.secondaryColor
+            ),
+            fontFamily: pickString(
+                branding.fontFamily,
+                DEFAULT_CONFIG.branding.fontFamily
+            ),
+        },
+        features: {
+            enableCharts: pickBoolean(
+                features.enableCharts,
+                DEFAULT_CONFIG.features.enableCharts
+            ),
+            enableTransactionHistory: pickBoolean(
+                features.enableTransactionHistory,
+                DEFAULT_CONFIG.features.enableTransactionHistory
+            ),
+            enableAnalytics: pickBoolean(
+                features.enableAnalytics,
+                DEFAULT_CONFIG.features.enableAnalytics
+            ),
+            enableNotifications: pickBoolean(
+                features.enableNotifications,
+                DEFAULT_CONFIG.features.enableNotifications
+            ),
+        },
+        stellar: {
+            network: STELLAR_NETWORKS.has(network)
+                ? network
+                : DEFAULT_CONFIG.stellar.network,
+            horizonUrl: pickString(
+                stellar.horizonUrl,
+                DEFAULT_CONFIG.stellar.horizonUrl
+            ),
+        },
     };
+}
+
+/**
+ * Map a Supabase/PostgREST error to a safe, user-facing message without
+ * leaking internal provider payloads or credentials.
+ */
+function toSafeError(error: any, fallback: string): Error {
+    const code: string | undefined = error?.code;
+    const status: number | undefined = error?.status;
+
+    if (code === '42501' || status === 401 || status === 403) {
+        return new Error('Forbidden');
+    }
+    if (code === '57014' || status === 408 || status === 504) {
+        return new Error('Request timed out. Please try again.');
+    }
+    if (code === 'PGRST301' || status === 429 || status === 503) {
+        return new Error('Service temporarily unavailable. Please try again.');
+    }
+    return new Error(fallback);
 }
 
 export interface CustomizationDraft {
@@ -81,7 +182,10 @@ export class CustomizationDraftService {
             .single();
 
         if (error) {
-            throw new Error(`Failed to save draft: ${error.message}`);
+            throw toSafeError(error, 'Failed to save draft');
+        }
+        if (!data) {
+            throw new Error('Failed to save draft');
         }
 
         return this.mapRow(data);
@@ -104,7 +208,7 @@ export class CustomizationDraftService {
             .single();
 
         if (error?.code === 'PGRST116') return null; // no rows
-        if (error) throw new Error(`Failed to get draft: ${error.message}`);
+        if (error) throw toSafeError(error, 'Failed to get draft');
 
         return data ? this.mapRow(data) : null;
     }
@@ -126,7 +230,7 @@ export class CustomizationDraftService {
             .single();
 
         if (error?.code === 'PGRST116') return null;
-        if (error) throw new Error(`Failed to load deployment: ${error.message}`);
+        if (error) throw toSafeError(error, 'Failed to load deployment');
         if (!deployment) return null;
         if (deployment.user_id !== userId) throw new Error('Forbidden');
 
@@ -134,13 +238,17 @@ export class CustomizationDraftService {
     }
 
     private mapRow(row: any): CustomizationDraft {
+        const createdAt = new Date(row?.created_at);
+        const updatedAt = new Date(row?.updated_at);
+        const now = new Date();
+
         return {
             id: row.id,
             userId: row.user_id,
             templateId: row.template_id,
             customizationConfig: normalizeDraftConfig(row.customization_config),
-            createdAt: new Date(row.created_at),
-            updatedAt: new Date(row.updated_at),
+            createdAt: Number.isNaN(createdAt.getTime()) ? now : createdAt,
+            updatedAt: Number.isNaN(updatedAt.getTime()) ? now : updatedAt,
         };
     }
 }

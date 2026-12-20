@@ -27,8 +27,14 @@ export function MobileDrawer({ open, onClose, user, navItems }: MobileDrawerProp
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
 
-  // Close drawer on route change
+  // Close drawer only when the route actually changes. Depending on `onClose`
+  // alone would re-fire on every parent render (callers often pass an inline
+  // arrow), immediately closing the drawer that was just opened and stealing
+  // focus back to the trigger.
+  const lastPathname = useRef(pathname);
   useEffect(() => {
+    if (lastPathname.current === pathname) return;
+    lastPathname.current = pathname;
     onClose();
   }, [pathname, onClose]);
 

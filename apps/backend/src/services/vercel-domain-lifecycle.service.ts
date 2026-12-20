@@ -69,6 +69,11 @@ export interface AddDomainWithDnsResult {
     verificationRequirements?: DomainVerification[];
     /** Human-readable error message. Present when success is false. */
     error?: string;
+    /**
+     * True when the domain was already registered on the project and the
+     * result reflects the existing registration (idempotent duplicate add).
+     */
+    alreadyExists?: boolean;
 }
 
 /**
@@ -156,6 +161,136 @@ export interface VercelDomainClient {
 
 const defaultVercelService = new VercelService();
 
+// ── Duplicate / retry / sanitization helpers ─────────────────────────────────
+
+/** Maximum number of attempts for transient Vercel failures. */
+const MAX_ATTEMPTS = 3;
+/** Base delay (ms) between retries; grows linearly with attempt number. */
+const RETRY_BASE_DELAY_MS = 200;
+/** Per-attempt timeout (ms) for Vercel calls. */
+const ATTEMPT_TIMEOUT_MS = 10_000;
+
+/** Error codes / messages that indicate the domain already exists on the project. */
+const DUPLICATE_DOMAIN_PATTERN = /domain_already_exists|already[_ ]?exists|already[_ ]?in[_ ]?use|409/i;
+
+/** Error codes / messages that indicate a transient failure worth retrying. */
+const TRANSIENT_ERROR_PATTERN =
+    /timeout|timed out|econnreset|econnrefused|etimedout|enotfound|socket hang up|network|temporar|429|5\d\d|rate[_ ]?limit/i;
+
+/** Error codes / messages that indicate an auth/permission denial (never retried). */
+const DENIED_ERROR_PATTERN = /unauthori[sz]ed|forbidden|invalid[_ ]?token|access[_ ]?denied|permission|401|403/i;
+
+/** Patterns that must never be surfaced to callers (secrets / raw provider payloads). */
+const SENSITIVE_PATTERN =
+    /(bearer\s+[a-z0-9._-]+)|((?:token|secret|api[_-]?key|authorization|password)\s*[:=]\s*\S+)|("(?:token|secret|apiKey|authorization)"\s*:\s*"[^"]*")/gi;
+
+/**
+ * Normalize a domain name: trim, lowercase, strip scheme/path/port and any
+ * trailing dot. Returns an empty string when the input is not a valid domain.
+ */
+export function normalizeDomain(input: string): string {
+    if (typeof input !== 'string') return '';
+    let value = input.trim().toLowerCase();
+    if (!value) return '';
+    // Strip scheme and any path/query/fragment.
+    value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//, '');
+    value = value.split(/[/?#]/)[0] ?? '';
+    // Strip port.
+    value = value.replace(/:\d+$/, '');
+    // Strip trailing dot(s).
+    value = value.replace(/\.+$/, '');
+    return value;
+}
+
+/** Returns true when the normalized domain is syntactically valid. */
+export function isValidDomain(domain: string): boolean {
+    if (!domain || domain.length > 253) return false;
+    if (domain.includes('..')) return false;
+    const labels = domain.split('.');
+    if (labels.length < 2) return false;
+    return labels.every(
+        (label) =>
+            label.length > 0 &&
+            label.length <= 63 &&
+            /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+    );
+}
+
+/** Remove secrets and raw provider payloads from an error message. */
+export function sanitizeErrorMessage(message: string, fallback = 'Unexpected error'): string {
+    if (typeof message !== 'string' || !message.trim()) return fallback;
+    let cleaned = message.replace(SENSITIVE_PATTERN, '[redacted]');
+    // Drop anything that looks like a raw JSON provider payload.
+    cleaned = cleaned.replace(/\{[\s\S]*\}/g, '[provider payload omitted]');
+    cleaned = cleaned.replace(/\s+/g, ' ').trim();
+    if (!cleaned) return fallback;
+    return cleaned.length > 300 ? `${cleaned.slice(0, 297)}...` : cleaned;
+}
+
+function errorMessageOf(err: unknown): string {
+    if (err instanceof Error) return err.message;
+    if (typeof err === 'string') return err;
+    return '';
+}
+
+function isDuplicateError(err: unknown): boolean {
+    const msg = errorMessageOf(err);
+    return DUPLICATE_DOMAIN_PATTERN.test(msg);
+}
+
+function isDeniedError(err: unknown): boolean {
+    const msg = errorMessageOf(err);
+    return DENIED_ERROR_PATTERN.test(msg);
+}
+
+function isTransientError(err: unknown): boolean {
+    if (isDeniedError(err)) return false;
+    const msg = errorMessageOf(err);
+    if (TRANSIENT_ERROR_PATTERN.test(msg)) return true;
+    // AbortError / timeout from our own wrapper.
+    return err instanceof Error && err.name === 'AbortError';
+}
+
+function delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Run an async operation with a per-attempt timeout and bounded retries for
+ * transient failures. Non-transient errors (including auth denials) are
+ * rethrown immediately.
+ */
+async function withRetryAndTimeout<T>(
+    operation: () => Promise<T>,
+    timeoutMs: number = ATTEMPT_TIMEOUT_MS,
+    maxAttempts: number = MAX_ATTEMPTS,
+): Promise<T> {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            const timeoutPromise = new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    const timeoutError = new Error('Vercel request timed out');
+                    timeoutError.name = 'AbortError';
+                    reject(timeoutError);
+                }, timeoutMs);
+            });
+            const result = await Promise.race([operation(), timeoutPromise]);
+            return result;
+        } catch (err: unknown) {
+            lastError = err;
+            if (!isTransientError(err) || attempt === maxAttempts) {
+                throw err;
+            }
+            await delay(RETRY_BASE_DELAY_MS * attempt);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    }
+    throw lastError;
+}
+
 // ── Service class ─────────────────────────────────────────────────────────────
 
 export class VercelDomainLifecycleService {
@@ -186,41 +321,77 @@ export class VercelDomainLifecycleService {
         domain: string,
         projectId: string,
     ): Promise<AddDomainWithDnsResult> {
+        const normalized = normalizeDomain(domain);
+
+        if (!isValidDomain(normalized)) {
+            return {
+                success: false,
+                domain: normalized || String(domain ?? ''),
+                dnsRecords: [],
+                providerInstructions: [],
+                error: 'Invalid domain name',
+            };
+        }
+
+        const buildSuccess = (
+            verification: DomainVerification[] | undefined,
+            alreadyExists: boolean,
+        ): AddDomainWithDnsResult => {
+            const dnsConfig = generateDnsConfiguration(normalized);
+            return {
+                success: true,
+                domain: normalized,
+                dnsRecords: dnsConfig.records,
+                providerInstructions: dnsConfig.providerInstructions,
+                verificationRequirements: verification,
+                ...(alreadyExists ? { alreadyExists: true } : {}),
+            };
+        };
+
         let vercelResult: AddDomainResult;
 
         try {
-            vercelResult = await this._vercel.addDomain({ domain, projectId });
+            vercelResult = await withRetryAndTimeout(() =>
+                this._vercel.addDomain({ domain: normalized, projectId }),
+            );
         } catch (err: unknown) {
+            // Duplicate submission: Vercel may reject with a 409 / DOMAIN_ALREADY_EXISTS.
+            // Treat as an idempotent success and return the current DNS configuration.
+            if (isDuplicateError(err)) {
+                return buildSuccess(undefined, true);
+            }
             return {
                 success: false,
-                domain,
+                domain: normalized,
                 dnsRecords: [],
                 providerInstructions: [],
-                error: err instanceof Error ? err.message : 'Unknown error registering domain with Vercel',
+                error: sanitizeErrorMessage(
+                    errorMessageOf(err),
+                    'Unknown error registering domain with Vercel',
+                ),
             };
         }
 
         if (!vercelResult.success) {
+            const rawError = vercelResult.error ?? '';
+            if (DUPLICATE_DOMAIN_PATTERN.test(rawError)) {
+                return buildSuccess(vercelResult.verification, true);
+            }
             return {
                 success: false,
-                domain,
+                domain: normalized,
                 dnsRecords: [],
                 providerInstructions: [],
-                error: vercelResult.error ?? 'Vercel rejected the domain registration',
+                error: sanitizeErrorMessage(
+                    rawError,
+                    'Vercel rejected the domain registration',
+                ),
             };
         }
 
         // Generate DNS instructions regardless of whether Vercel also returned
         // verification requirements — both sources of information are useful.
-        const dnsConfig = generateDnsConfiguration(domain);
-
-        return {
-            success: true,
-            domain,
-            dnsRecords: dnsConfig.records,
-            providerInstructions: dnsConfig.providerInstructions,
-            verificationRequirements: vercelResult.verification,
-        };
+        return buildSuccess(vercelResult.verification, false);
     }
 
     // ── 2. Verify DNS propagation ─────────────────────────────────────────────
@@ -241,13 +412,25 @@ export class VercelDomainLifecycleService {
         domain: string,
         projectId: string,
     ): Promise<DnsPropagationResult> {
+        const normalized = normalizeDomain(domain);
+        if (!isValidDomain(normalized)) {
+            return {
+                domain: normalized || String(domain ?? ''),
+                verified: false,
+                certState: 'pending',
+                reason: 'Invalid domain name',
+            };
+        }
+
         try {
             // Step 1: Check Vercel's ownership verification
-            const verification = await this._vercel.verifyDomain(domain);
+            const verification = await withRetryAndTimeout(() =>
+                this._vercel.verifyDomain(normalized),
+            );
 
             if (!verification.verified) {
                 return {
-                    domain,
+                    domain: normalized,
                     verified: false,
                     certState: 'pending',
                     requirements: verification.requirements,
@@ -256,11 +439,13 @@ export class VercelDomainLifecycleService {
             }
 
             // Step 2: Check TLS certificate state
-            const cert = await this._vercel.getCertificate(projectId, domain);
+            const cert = await withRetryAndTimeout(() =>
+                this._vercel.getCertificate(projectId, normalized),
+            );
 
             if (cert.state === 'active') {
                 return {
-                    domain,
+                    domain: normalized,
                     verified: true,
                     certState: 'active',
                 };
@@ -268,26 +453,32 @@ export class VercelDomainLifecycleService {
 
             if (cert.state === 'error') {
                 return {
-                    domain,
+                    domain: normalized,
                     verified: false,
                     certState: 'error',
-                    reason: cert.error ?? 'TLS certificate provisioning failed',
+                    reason: sanitizeErrorMessage(
+                        cert.error ?? '',
+                        'TLS certificate provisioning failed',
+                    ),
                 };
             }
 
             // cert.state === 'pending'
             return {
-                domain,
+                domain: normalized,
                 verified: false,
                 certState: 'pending',
                 reason: 'TLS certificate is still being provisioned',
             };
         } catch (err: unknown) {
             return {
-                domain,
+                domain: normalized,
                 verified: false,
                 certState: 'pending',
-                reason: err instanceof Error ? err.message : 'Unexpected error during DNS verification',
+                reason: sanitizeErrorMessage(
+                    errorMessageOf(err),
+                    'Unexpected error during DNS verification',
+                ),
             };
         }
     }
@@ -322,22 +513,43 @@ export class VercelDomainLifecycleService {
         projectId: string,
         deploymentIds: string[] = [],
     ): Promise<RemoveDomainResult> {
+        const normalized = normalizeDomain(domain);
+
+        if (!isValidDomain(normalized)) {
+            return {
+                success: false,
+                domain: normalized || String(domain ?? ''),
+                aliasesMatched: 0,
+                partialFailureReason: 'Invalid domain name',
+            };
+        }
+
         // Step a: Remove the domain from Vercel.
         // VercelService.removeDomain() already swallows 404 and logs other errors.
         try {
-            await this._vercel.removeDomain(domain, projectId);
+            await withRetryAndTimeout(() =>
+                this._vercel.removeDomain(normalized, projectId),
+            );
         } catch (err: unknown) {
+            // Duplicate submission: domain already removed (404 / not found) is an
+            // idempotent success.
+            if (isDuplicateError(err) || /not[_ ]?found|404/i.test(errorMessageOf(err))) {
+                return { success: true, domain: normalized, aliasesMatched: 0 };
+            }
             return {
                 success: false,
-                domain,
+                domain: normalized,
                 aliasesMatched: 0,
-                partialFailureReason: err instanceof Error ? err.message : 'Failed to remove domain from Vercel',
+                partialFailureReason: sanitizeErrorMessage(
+                    errorMessageOf(err),
+                    'Failed to remove domain from Vercel',
+                ),
             };
         }
 
         // Step b: Clean up deployment aliases pointing at this domain.
         if (deploymentIds.length === 0) {
-            return { success: true, domain, aliasesMatched: 0 };
+            return { success: true, domain: normalized, aliasesMatched: 0 };
         }
 
         let aliasesMatched = 0;
@@ -345,14 +557,18 @@ export class VercelDomainLifecycleService {
 
         for (const deploymentId of deploymentIds) {
             try {
-                const aliases = await this._vercel.listDeploymentAliases(deploymentId);
-                const matching = aliases.filter((a) => a.alias === domain || a.alias.endsWith(`.${domain}`));
+                const aliases = await withRetryAndTimeout(() =>
+                    this._vercel.listDeploymentAliases(deploymentId),
+                );
+                const matching = aliases.filter(
+                    (a) => a.alias === normalized || a.alias.endsWith(`.${normalized}`),
+                );
                 aliasesMatched += matching.length;
                 // Note: Vercel alias deletion is handled at the project-domain level
                 // (removing the project domain effectively deactivates the alias).
                 // We count matches here for observability.
             } catch (err: unknown) {
-                const msg = err instanceof Error ? err.message : 'Unknown error';
+                const msg = sanitizeErrorMessage(errorMessageOf(err), 'Unknown error');
                 cleanupErrors.push(`deployment ${deploymentId}: ${msg}`);
             }
         }
@@ -360,14 +576,14 @@ export class VercelDomainLifecycleService {
         if (cleanupErrors.length > 0) {
             return {
                 success: true,
-                domain,
+                domain: normalized,
                 aliasesMatched,
                 partialFailure: true,
                 partialFailureReason: `Alias cleanup encountered errors: ${cleanupErrors.join('; ')}`,
             };
         }
 
-        return { success: true, domain, aliasesMatched };
+        return { success: true, domain: normalized, aliasesMatched };
     }
 
     // ── Convenience: get DNS records for a domain without touching Vercel ─────
@@ -382,7 +598,9 @@ export class VercelDomainLifecycleService {
      * @param domain The fully-qualified domain name.
      */
     getDnsRecords(domain: string): DnsRecord[] {
-        return generateDnsRecords(domain);
+        const normalized = normalizeDomain(domain);
+        if (!isValidDomain(normalized)) return [];
+        return generateDnsRecords(normalized);
     }
 }
 

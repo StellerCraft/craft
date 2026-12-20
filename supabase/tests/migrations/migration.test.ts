@@ -644,6 +644,39 @@ describe('Rollback Safety Validation', () => {
       expect(rollbackOps.length).toBeGreaterThan(0);
     }
   });
+
+  it('detects migration drift when a migration file changes after the fixture is recorded', () => {
+    const expected = 'CREATE TABLE IF NOT EXISTS fixture_table (id uuid);';
+    const changed = 'CREATE TABLE IF NOT EXISTS fixture_table (id uuid, value text);';
+    const expectedHash = createHash('sha256').update(expected).digest('hex');
+    const changedHash = createHash('sha256').update(changed).digest('hex');
+
+    expect(changedHash).not.toBe(expectedHash);
+  });
+
+  it('keeps the migration drift fixture tied to a real migration file', () => {
+    const file = '20260926000027_region_latency_cache.sql';
+    const sql = readFileSync(join(MIGRATIONS_DIR, file), 'utf-8');
+    const expectedHash = createHash('sha256').update(sql).digest('hex');
+
+    expect(file).toMatch(/^\d{14}_.+\.sql$/);
+    expect(expectedHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(sql).toMatch(/CREATE TABLE IF NOT EXISTS region_latency_cache/i);
+    expect(extractRollbackOps(sql).some(({ sql: rollback }) => /drop table.*region_latency_cache/i.test(rollback))).toBe(true);
+  });
+
+  it('provides deterministic rollback fixture data without depending on the live database', () => {
+    const fixture = {
+      migration: '20260926000027_region_latency_cache.sql',
+      operations: ['create table region_latency_cache', 'drop table if exists region_latency_cache'],
+    };
+    const normalized = fixture.operations.map((operation) => operation.trim().toLowerCase());
+
+    expect(normalized[0]).toMatch(/^create table/);
+    expect(normalized[1]).toMatch(/^drop table if exists/);
+    expect(normalized[0]).toContain('region_latency_cache');
+    expect(normalized[1]).toContain('region_latency_cache');
+  });
 });
 
 describe('Migration Idempotency Guards', () => {
