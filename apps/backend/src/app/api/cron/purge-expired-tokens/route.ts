@@ -20,42 +20,58 @@ import { cronFailureTrackerService } from '@/services/cron-failure-tracker.servi
  */
 
 const JOB_NAME = 'purge-expired-tokens';
+const BATCH_SIZE = 500;
+const MAX_BATCHES = 100;
 
 async function handlePurge(req: NextRequest) {
     try {
         const supabase = createClient();
-        const now = new Date().toISOString();
+        const nowIso = new Date().toISOString();
+        let totalPurged = 0;
 
-        const { error, count } = await supabase
-            .from('profiles')
-            .update({
-                github_token_encrypted: null,
-                github_token_expires_at: null,
-                github_connected: false,
-            })
-            .lt('github_token_expires_at', now)
-            .not('github_token_expires_at', 'is', null);
+        for (let batch = 0; batch < MAX_BATCHES; batch++) {
+            const { data, error } = await supabase
+                .from('profiles')
+                .select('id')
+                .lt('github_token_expires_at', nowIso)
+                .not('github_token_expires_at', 'is', null)
+                .limit(BATCH_SIZE);
 
-        if (error) {
-            await cronFailureTrackerService.recordFailure(JOB_NAME, error.message);
-            return NextResponse.json({ error: 'Failed to purge expired tokens' }, { status: 500 });
-        }
+            if (error) {
+                await cronFailureTrackerService.recordFailure(JOB_NAME, error.message);
+                return NextResponse.json({ error: error.message }, { status: 500 });
+            }
 
-        const { error: resetError, count: resetCount } = await supabase
-            .from('password_reset_tokens')
-            .delete()
-            .lt('expires_at', now);
+            const ids = (data ?? []).map((row: { id: string }) => row.id);
+            if (ids.length === 0) {
+                break;
+            }
 
-        if (resetError) {
-            await cronFailureTrackerService.recordFailure(JOB_NAME, resetError.message);
-            return NextResponse.json({ error: 'Failed to purge expired reset tokens' }, { status: 500 });
+            const { error: updateError, count } = await supabase
+                .from('profiles')
+                .update({
+                    github_token_encrypted: null,
+                    github_token_expires_at: null,
+                    github_connected: false,
+                })
+                .in('id', ids)
+                .lt('github_token_expires_at', nowIso)
+                .not('github_token_expires_at', 'is', null);
+
+            if (updateError) {
+                await cronFailureTrackerService.recordFailure(JOB_NAME, updateError.message);
+                return NextResponse.json({ error: updateError.message }, { status: 500 });
+            }
+
+            totalPurged += count ?? ids.length;
+
+            if (ids.length < BATCH_SIZE) {
+                break;
+            }
         }
 
         await cronFailureTrackerService.recordSuccess(JOB_NAME);
-        return NextResponse.json({
-            purged: count ?? 0,
-            purgedResetTokens: resetCount ?? 0,
-        });
+        return NextResponse.json({ purged: totalPurged });
     } catch (err: any) {
         const errorMessage = err?.message || 'Purge failed';
         await cronFailureTrackerService.recordFailure(JOB_NAME, errorMessage);

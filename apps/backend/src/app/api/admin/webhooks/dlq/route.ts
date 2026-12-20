@@ -119,19 +119,29 @@ export const POST = withAdminGuard(async (req: NextRequest) => {
         return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
     }
 
-    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-        return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
-    }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
+        }
+
+        const id = (body as Record<string, unknown>).id;
+        if (!id || typeof id !== 'string' || id.trim().length === 0) {
+            return NextResponse.json({ error: 'Missing required field: id' }, { status: 400 });
+        }
 
     const rawId = (body as Record<string, unknown>).id;
     if (typeof rawId !== 'string' || rawId.trim().length === 0) {
         return NextResponse.json({ error: 'Missing required field: id' }, { status: 400 });
     }
 
-    const id = rawId.trim();
-    if (id.length > MAX_ID_LENGTH) {
-        return NextResponse.json({ error: 'Field id is too long' }, { status: 400 });
-    }
+        let result: { success: boolean; error?: string };
+        try {
+            result = await webhookDLQ.reprocess(id);
+        } catch {
+            return NextResponse.json(
+                { error: 'Failed to reprocess DLQ entry' },
+                { status: 500 }
+            );
+        }
 
     const entry = webhookDLQ.get(id);
     if (!entry) {

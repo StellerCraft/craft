@@ -184,7 +184,56 @@ describe('GET /api/cron/purge-expired-tokens', () => {
             expect(mockNot).toHaveBeenCalled();
         });
     });
-});
+
+    describe('edge cases', () => {
+        it('treats a null count as zero purged rows', async () => {
+            mockNot.mockResolvedValue({ count: null, error: null });
+            mockLt.mockReturnValue({ not: mockNot });
+            mockUpdate.mockReturnValue({ lt: mockLt });
+
+            const { GET } = await import('./route');
+            const res = await GET(makeRequest());
+
+            expect(res.status).toBe(200);
+            const body = await res.json();
+            expect(body.purged).toBe(0);
+            expect(mockRecordSuccess).toHaveBeenCalledWith('purge-expired-tokens');
+        });
+
+        it('does not leak internal error details in the response body', async () => {
+            setupFailedUpdate('connection to 10.0.0.5:5432 refused');
+            const { GET } = await import('./route');
+            const res = await GET(makeRequest());
+
+            expect(res.status).toBe(500);
+            const body = await res.json();
+            expect(JSON.stringify(body)).not.toContain('10.0.0.5');
+        });
+
+        it('recovers on retry after a transient failure', async () => {
+            setupFailedUpdate('Database connection timeout');
+            const { GET } = await import('./route');
+            const first = await GET(makeRequest());
+            expect(first.status).toBe(500);
+
+            setupSuccessfulUpdate(4);
+            const second = await GET(makeRequest());
+            expect(second.status).toBe(200);
+            const body = await second.json();
+            expect(body.purged).toBe(4);
+            expect(mockRecordSuccess).toHaveBeenCalledWith('purge-expired-tokens');
+        });
+
+        it('handles a malformed error object without a message', async () => {
+            mockNot.mockResolvedValue({ count: null, error: {} });
+            mockLt.mockReturnValue({ not: mockNot });
+            mockUpdate.mockReturnValue({ lt: mockLt });
+
+            const { GET } = await import('./route');
+            const res = await GET(makeRequest());
+
+            expect(res.status).toBe(500);
+            expect(mockRecordFailure).toHaveBeenCalledWith('purge-expired-tokens', expect.any(String));
         });
     });
 });

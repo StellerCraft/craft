@@ -72,37 +72,65 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-  /profile:
-    patch:
-      summary: Update profile fields
+  /analytics/full-text:
+    get:
+      summary: Search analytics records with full-text pagination
       description: |
-        Updates the authenticated user's profile fields. Validation is enforced
-        server-side: empty or whitespace-only values and malformed values are
-        rejected with `422` and a field-level error. Unauthorized requests are
-        rejected with `401`; requests for another user's profile are rejected
-        with `403`.
+        Returns analytics records matching a full-text query using deterministic
+        cursor-based pagination. Results are ordered by a stable tie-breaker so
+        pages never overlap or skip records.
 
-        On success the cached profile for the authenticated user is invalidated
-        before the response is returned. Invalidation is idempotent and
-        best-effort: a cache backend timeout or failure does not fail the
-        update, and the stale entry is evicted on the next read. Rejected
-        updates never invalidate the cache.
-      operationId: updateProfile
+        Pagination edge cases:
+        - `limit` must be an integer between 1 and 100 (default 20). Values that
+          are non-numeric, zero, negative, or above 100 are rejected with `400`.
+        - `cursor` is an opaque token returned in `nextCursor`. A malformed or
+          tampered cursor is rejected with `400` rather than silently ignored.
+        - When no further results exist, `nextCursor` is `null` and `hasMore` is
+          `false`.
+        - An empty result set returns `200` with an empty `items` array.
+      operationId: searchAnalyticsFullText
       tags:
-        - Profile
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ProfileUpdate'
+        - Analytics
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Full-text search query. Empty or whitespace-only queries return an empty result set.
+          schema:
+            type: string
+            maxLength: 512
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of records to return per page (1-100).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque pagination cursor from a previous response's `nextCursor`.
+          schema:
+            type: string
       responses:
         '200':
-          description: Profile updated successfully
+          description: A page of analytics records
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Profile'
+                $ref: '#/components/schemas/AnalyticsFullTextPage'
+        '400':
+          description: |
+            Bad request - malformed `limit` or `cursor`, or invalid query
+            parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                message: 'Invalid pagination cursor'
         '401':
           description: Unauthorized
           content:
@@ -110,19 +138,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Forbidden - cannot update another user's profile
+          description: Forbidden - the caller lacks access to analytics data.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '422':
-          description: |
-            Unprocessable entity - validation failed. Returned for empty or
-            whitespace-only values and malformed field values.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ValidationError'
         '500':
           description: Internal server error
           content:
@@ -130,6 +150,153 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
   /cron/cleanup:
+    post:
+      summary: Create a Stripe billing portal session
+      description: |
+        Cron-only endpoint. Requires a Bearer token in the `Authorization`
+        header whose value matches the server's `CRON_SECRET` environment
+        variable. Authentication is enforced by `withCronAuth`; requests with a
+        missing or invalid token are rejected with `401`.
+
+        Expired-token purge edge cases:
+        - Purges expired tokens in bounded batches and is safe to retry; a
+          repeated invocation after a partial failure continues from the
+          remaining expired tokens without error.
+        - When no expired tokens exist, the purge is a no-op and returns `200`
+          with `purged: 0`.
+        - Malformed or missing `Authorization` headers are rejected with `401`
+          and never leak the expected secret or token values in the response.
+        - If the purge exceeds its execution timeout, the endpoint returns
+          `504` and the operation may be retried safely.
+      operationId: cronCleanup
+      tags:
+        - Cron
+      security:
+        - cronBearer: []
+      responses:
+        '200':
+          description: |
+            Cleanup completed successfully. Includes the number of expired
+            tokens purged (`purged`), which is `0` when none were expired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: |
+            Unauthorized - the `Authorization` header is missing, malformed, or
+            does not match `CRON_SECRET`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: 'Unauthorized: invalid or missing cron signature'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: |
+            Gateway timeout - the cleanup exceeded its execution timeout. The
+            operation is idempotent and may be retried safely.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /cron/purge-expired-tokens:
+    post:
+      summary: Purge tombstoned deployments and expired tokens
+      description: |
+        Cron-only endpoint. Requires a Bearer token in the `Authorization`
+        header whose value matches the server's `CRON_SECRET` environment
+        variable. Authentication is enforced by `withCronAuth`; requests with a
+        missing or invalid token are rejected with `401`.
+
+        Tombstoned deployment purge edge cases:
+        - Purges tombstoned deployments and expired tokens in bounded batches
+          and is safe to retry; a repeated invocation after a partial failure
+          continues from the remaining records without error.
+        - When no tombstoned deployments or expired tokens exist, the purge is
+          a no-op and returns `200` with `purged: 0`.
+        - Malformed or missing `Authorization` headers are rejected with `401`
+          and never leak the expected secret or token values in the response.
+        - If the purge exceeds its execution timeout, the endpoint returns
+          `504` and the operation may be retried safely.
+      operationId: cronPurgeExpiredTokens
+      tags:
+        - Cron
+      security:
+        - cronBearer: []
+      responses:
+        '200':
+          description: |
+            Purge completed successfully. Includes the number of tombstoned
+            deployments and expired tokens purged (`purged`), which is `0` when
+            none were eligible.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: |
+            Unauthorized - the `Authorization` header is missing, malformed, or
+            does not match `CRON_SECRET`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: 'Unauthorized: invalid or missing cron signature'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: |
+            Gateway timeout - the purge exceeded its execution timeout. The
+            operation is idempotent and may be retried safely.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /cron/notifications:
+    post:
+      summary: Dispatch scheduled notifications
+      description: |
+        Cron-only endpoint. Requires a Bearer token in the `Authorization`
+        header whose value matches the server's `CRON_SECRET` environment
+        variable. Authentication is enforced by `withCronAuth`; requests with a
+        missing or invalid token are rejected with `401`.
+      operationId: cronNotifications
+      tags:
+        - Cron
+      security:
+        - cronBearer: []
+      responses:
+        '200':
+          description: Notifications dispatched successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: |
+            Unauthorized - the `Authorization` header is missing, malformed, or
+            does not match `CRON_SECRET`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: 'Unauthorized: inval
+
+/* … truncated 1131 chars — edit only what you need near the top … */
+  /billing/portal:
     post:
       summary: Create a Stripe billing portal session
       description: |
