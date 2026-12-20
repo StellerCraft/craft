@@ -17,6 +17,22 @@
  * | Bids only           | bestAsk, midPrice, spread, spreadPercent undefined |
  * | Asks only           | bestBid, midPrice, spread, spreadPercent undefined |
  * | Crossed book        | midPrice computed, `crossed: true` flag set     |
+ * | Malformed level     | Level skipped deterministically (see below)     |
+ *
+ * ## Precision handling (#1639)
+ * Horizon reports prices and amounts as fixed-point decimal strings with up
+ * to seven decimal places. Parsing them into IEEE-754 doubles and comparing
+ * them directly loses precision (e.g. `0.1 + 0.2 !== 0.3`, or two distinct
+ * seven-decimal prices collapsing to the same double). All price/amount
+ * parsing, ordering, and arithmetic in this module is therefore performed on
+ * scaled integers (`BigInt` at a fixed scale of {@link PRICE_SCALE_DECIMALS}
+ * decimal places) and only converted to `number` at the public boundary.
+ *
+ * A level is considered malformed and skipped when its `price` or `amount`
+ * string is not a finite, non-negative decimal with at most
+ * {@link PRICE_SCALE_DECIMALS} fractional digits, or when its `price_r`
+ * rational is present but inconsistent with the decimal price. Malformed
+ * levels never throw and never poison the remaining levels.
  */
 
 // ── Input types (mirror Horizon order book API) ───────────────────────────────
@@ -74,6 +90,95 @@ export interface DexPriceResult {
  */
 export const PRICE_TOLERANCE = 1e-6;
 
+// ── Fixed-precision arithmetic (#1639) ────────────────────────────────────────
+
+/** Number of fractional decimal places supported by Horizon fixed-point values. */
+export const PRICE_SCALE_DECIMALS = 7;
+
+/** 10 ** PRICE_SCALE_DECIMALS as a BigInt scale factor. */
+const SCALE = 10n ** BigInt(PRICE_SCALE_DECIMALS);
+
+/** Matches a non-negative decimal string with at most PRICE_SCALE_DECIMALS fractional digits. */
+const DECIMAL_PATTERN = /^\d+(?:\.\d{1,7})?$/;
+
+/**
+ * Parse a Horizon fixed-point decimal string into a scaled BigInt.
+ * Returns `undefined` for malformed input (non-string, negative, scientific
+ * notation, NaN/Infinity, or more than {@link PRICE_SCALE_DECIMALS} decimals).
+ */
+function parseScaledDecimal(value: unknown): bigint | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (!DECIMAL_PATTERN.test(trimmed)) return undefined;
+
+    const [whole, fraction = ''] = trimmed.split('.');
+    const paddedFraction = fraction.padEnd(PRICE_SCALE_DECIMALS, '0');
+    try {
+        return BigInt(whole) * SCALE + BigInt(paddedFraction || '0');
+    } catch {
+        return undefined;
+    }
+}
+
+/** Convert a scaled BigInt back to a JS number (only at the public boundary). */
+function scaledToNumber(value: bigint): number {
+    return Number(value) / Number(SCALE);
+}
+
+/**
+ * Validate a single order book level and return its scaled price/amount.
+ * A level is rejected when either field is malformed, when the amount is not
+ * strictly positive, or when `price_r` is present but does not agree with the
+ * decimal price (within one unit of the fixed-point scale).
+ */
+function parseLevel(level: OrderBookLevel | undefined | null): { price: bigint; amount: bigint } | undefined {
+    if (!level || typeof level !== 'object') return undefined;
+
+    const price = parseScaledDecimal(level.price);
+    const amount = parseScaledDecimal(level.amount);
+    if (price === undefined || amount === undefined) return undefined;
+    if (price <= 0n || amount <= 0n) return undefined;
+
+    const rational = level.price_r;
+    if (rational !== undefined && rational !== null) {
+        const { n, d } = rational;
+        if (
+            typeof n !== 'number' ||
+            typeof d !== 'number' ||
+            !Number.isInteger(n) ||
+            !Number.isInteger(d) ||
+            n <= 0 ||
+            d <= 0
+        ) {
+            return undefined;
+        }
+        // Compare price against n/d using integer cross-multiplication:
+        // |price * d - n * SCALE| <= d  (i.e. within one scaled unit).
+        const lhs = price * BigInt(d);
+        const rhs = BigInt(n) * SCALE;
+        const diff = lhs >= rhs ? lhs - rhs : rhs - lhs;
+        if (diff > BigInt(d)) return undefined;
+    }
+
+    return { price, amount };
+}
+
+/** Parse and validate all levels, dropping malformed entries deterministically. */
+function parseLevels(levels: OrderBookLevel[] | undefined | null): Array<{ price: bigint; amount: bigint }> {
+    if (!Array.isArray(levels)) return [];
+    const parsed: Array<{ price: bigint; amount: bigint }> = [];
+    for (const level of levels) {
+        const p = parseLevel(level);
+        if (p) parsed.push(p);
+    }
+    return parsed;
+}
+
+/** Return the top (best) scaled price from a list of levels, or undefined. */
+function topScaledPrice(levels: Array<{ price: bigint; amount: bigint }>): bigint | undefined {
+    return levels.length > 0 ? levels[0].price : undefined;
+}
+
 // ── Core computation ──────────────────────────────────────────────────────────
 
 /**
@@ -92,19 +197,36 @@ export const PRICE_TOLERANCE = 1e-6;
  * ```
  */
 export function computeDexPrice(book: OrderBookSnapshot): DexPriceResult {
-    const bestBid = topPrice(book.bids);
-    const bestAsk = topPrice(book.asks);
-    const empty = bestBid === undefined && bestAsk === undefined;
-    const crossed = bestBid !== undefined && bestAsk !== undefined && bestBid >= bestAsk;
+    const bids = parseLevels(book?.bids);
+    const asks = parseLevels(book?.asks);
+
+    const bestBidScaled = topScaledPrice(bids);
+    const bestAskScaled = topScaledPrice(asks);
+
+    const empty = bestBidScaled === undefined && bestAskScaled === undefined;
+    const crossed =
+        bestBidScaled !== undefined &&
+        bestAskScaled !== undefined &&
+        bestBidScaled >= bestAskScaled;
+
+    const bestBid = bestBidScaled !== undefined ? scaledToNumber(bestBidScaled) : undefined;
+    const bestAsk = bestAskScaled !== undefined ? scaledToNumber(bestAskScaled) : undefined;
 
     let midPrice: number | undefined;
     let spread: number | undefined;
     let spreadPercent: number | undefined;
 
-    if (bestBid !== undefined && bestAsk !== undefined) {
-        midPrice = (bestBid + bestAsk) / 2;
-        spread = bestAsk - bestBid;
-        spreadPercent = midPrice > 0 ? (spread / midPrice) * 100 : undefined;
+    if (bestBidScaled !== undefined && bestAskScaled !== undefined) {
+        // Compute mid/spread in scaled integer space to avoid float drift.
+        const midScaled = (bestBidScaled + bestAskScaled) / 2n;
+        const spreadScaled = bestAskScaled - bestBidScaled;
+
+        midPrice = scaledToNumber(midScaled);
+        spread = scaledToNumber(spreadScaled);
+        spreadPercent =
+            midScaled > 0n
+                ? (Number(spreadScaled) / Number(midScaled)) * 100
+                : undefined;
     }
 
     return { bestBid, bestAsk, midPrice, spread, spreadPercent, crossed, empty };
@@ -119,24 +241,39 @@ export function computeDexPrice(book: OrderBookSnapshot): DexPriceResult {
  * @returns VWAP across consumed levels, or `undefined` when levels is empty
  */
 export function computeVwap(levels: OrderBookLevel[], maxVolume?: number): number | undefined {
-    if (levels.length === 0) return undefined;
+    const parsed = parseLevels(levels);
+    if (parsed.length === 0) return undefined;
 
-    let weightedSum = 0;
-    let totalVolume = 0;
-    const limit = maxVolume ?? Infinity;
-
-    for (const level of levels) {
-        const price = parseFloat(level.price);
-        const amount = parseFloat(level.amount);
-        if (!isFinite(price) || !isFinite(amount) || amount <= 0) continue;
-
-        const consumed = Math.min(amount, limit - totalVolume);
-        weightedSum += price * consumed;
-        totalVolume += consumed;
-        if (totalVolume >= limit) break;
+    // maxVolume is expressed in base-asset units; convert to scaled integer.
+    // A non-finite, negative, or malformed limit is treated as unbounded.
+    let limitScaled: bigint | undefined;
+    if (maxVolume !== undefined) {
+        if (typeof maxVolume !== 'number' || !Number.isFinite(maxVolume) || maxVolume < 0) {
+            return undefined;
+        }
+        limitScaled = BigInt(Math.round(maxVolume * Number(SCALE)));
     }
 
-    return totalVolume > 0 ? weightedSum / totalVolume : undefined;
+    let weightedSum = 0n;
+    let totalVolume = 0n;
+
+    for (const { price, amount } of parsed) {
+        let consumed = amount;
+        if (limitScaled !== undefined) {
+            const remaining = limitScaled - totalVolume;
+            if (remaining <= 0n) break;
+            consumed = amount < remaining ? amount : remaining;
+        }
+
+        // price and consumed are both scaled by SCALE; the product is scaled
+        // by SCALE^2. Divide by SCALE once to keep the accumulator at SCALE.
+        weightedSum += (price * consumed) / SCALE;
+        totalVolume += consumed;
+        if (limitScaled !== undefined && totalVolume >= limitScaled) break;
+    }
+
+    if (totalVolume <= 0n) return undefined;
+    return Number(weightedSum) / Number(totalVolume);
 }
 
 /**
@@ -144,6 +281,12 @@ export function computeVwap(levels: OrderBookLevel[], maxVolume?: number): numbe
  * Useful in snapshot tests to account for floating-point rounding.
  */
 export function assertPriceClose(actual: number, expected: number, tolerance = PRICE_TOLERANCE): void {
+    if (!Number.isFinite(actual) || !Number.isFinite(expected)) {
+        throw new Error('Price assertion failed: actual and expected must be finite numbers');
+    }
+    if (!Number.isFinite(tolerance) || tolerance < 0) {
+        throw new Error('Price assertion failed: tolerance must be a non-negative finite number');
+    }
     const relErr = Math.abs(actual - expected) / (Math.abs(expected) || 1);
     if (relErr > tolerance) {
         throw new Error(
@@ -201,7 +344,9 @@ export function verifyOrderBookConsistency(
 
     if (
         primaryPrice.midPrice === undefined ||
-        secondaryPrice.midPrice === undefined
+        secondaryPrice.midPrice === undefined ||
+        !Number.isFinite(primaryPrice.midPrice) ||
+        !Number.isFinite(secondaryPrice.midPrice)
     ) {
         return {
             consistent: true,
@@ -246,9 +391,9 @@ export function verifyOrderBookConsistency(
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
 function topPrice(levels: OrderBookLevel[]): number | undefined {
-    if (levels.length === 0) return undefined;
-    const p = parseFloat(levels[0].price);
-    return isFinite(p) ? p : undefined;
+    const parsed = parseLevels(levels);
+    const top = topScaledPrice(parsed);
+    return top !== undefined ? scaledToNumber(top) : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -296,49 +441,61 @@ export interface EnrichedDexPriceResult extends DexPriceResult {
  * @returns Array of outlier price values (empty when none detected)
  */
 export function detectOutliers(levels: OrderBookLevel[]): number[] {
-    const prices = levels
-        .map((l) => parseFloat(l.price))
-        .filter((p) => isFinite(p));
+    // Parse prices into scaled integers so ordering and deviation math are exact.
+    const prices: bigint[] = [];
+    if (Array.isArray(levels)) {
+        for (const level of levels) {
+            const p = parseScaledDecimal(level?.price);
+            if (p !== undefined && p > 0n) prices.push(p);
+        }
+    }
 
     if (prices.length < 2) return [];
 
     // Compute median
-    const sorted = [...prices].sort((a, b) => a - b);
+    const sorted = [...prices].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const mid = Math.floor(sorted.length / 2);
     const median =
         sorted.length % 2 === 1
             ? sorted[mid]
-            : (sorted[mid - 1] + sorted[mid]) / 2;
+            : (sorted[mid - 1] + sorted[mid]) / 2n;
 
     // Compute MAD (median of absolute deviations from the median)
-    const deviations = prices.map((p) => Math.abs(p - median));
-    const sortedDev = [...deviations].sort((a, b) => a - b);
+    const deviations = prices.map((p) => (p >= median ? p - median : median - p));
+    const sortedDev = [...deviations].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const madMid = Math.floor(sortedDev.length / 2);
     const mad =
         sortedDev.length % 2 === 1
             ? sortedDev[madMid]
-            : (sortedDev[madMid - 1] + sortedDev[madMid]) / 2;
+            : (sortedDev[madMid - 1] + sortedDev[madMid]) / 2n;
 
-    // Normalise MAD to the same scale as a standard deviation (Gaussian assumption)
-    let normalisedMad = mad / 0.6745;
+    // Normalise MAD to the same scale as a standard deviation (Gaussian assumption).
+    // 0.6745 is represented as 6745 / 10000 to keep the arithmetic exact.
+    let normalisedMad = (mad * 10000n) / 6745n;
 
-    if (normalisedMad === 0) {
+    if (normalisedMad === 0n) {
         // MAD is zero when more than half the values share the same price.
         // Check whether all values are identical — if so, nothing is an outlier.
         if (sorted[0] === sorted[sorted.length - 1]) return [];
 
         // Fall back to the mean absolute deviation so lone extreme values are
         // still detected in majority-tie distributions (e.g. 20 × 1.0 + 1 × 10).
-        const meanAbsDev =
-            deviations.reduce((s, d) => s + d, 0) / deviations.length;
-        normalisedMad = meanAbsDev / 0.6745;
+        const deviationSum = deviations.reduce((s, d) => s + d, 0n);
+        const meanAbsDev = deviationSum / BigInt(deviations.length);
+        normalisedMad = (meanAbsDev * 10000n) / 6745n;
 
         // If the fallback is still zero (can't happen given the all-equal check
         // above, but guard defensively), nothing is an outlier.
-        if (normalisedMad === 0) return [];
+        if (normalisedMad === 0n) return [];
     }
 
-    return prices.filter((p) => Math.abs(p - median) > 3 * normalisedMad);
+    const threshold = 3n * normalisedMad;
+    return prices
+        .filter((p) => {
+            const diff = p >= median ? p - median : median - p;
+            return diff > threshold;
+        })
+        .map(scaledToNumber);
 }
 
 /**
@@ -384,6 +541,78 @@ export interface OrderBookFetcher {
     fetch(): Promise<OrderBookSnapshot>;
 }
 
+// ── Feed error classification (#1639) ─────────────────────────────────────────
+
+/**
+ * Stable, non-leaking error codes surfaced by the ledger price feed.
+ * Messages never include provider payloads, credentials, or raw error bodies.
+ */
+export type PriceFeedErrorCode = 'DENIED' | 'TIMEOUT' | 'MALFORMED' | 'FETCH_FAILED';
+
+export class PriceFeedError extends Error {
+    readonly code: PriceFeedErrorCode;
+    readonly retryable: boolean;
+
+    constructor(code: PriceFeedErrorCode, message: string, retryable: boolean) {
+        super(message);
+        this.name = 'PriceFeedError';
+        this.code = code;
+        this.retryable = retryable;
+    }
+}
+
+const TIMEOUT_HINT = /timeout|timed out|etimedout|aborted/i;
+const DENIED_HINT = /denied|forbidden|unauthori[sz]ed|401|403/i;
+
+/**
+ * Normalise an arbitrary thrown value into a {@link PriceFeedError} without
+ * echoing the original message (which may contain provider payloads or
+ * credentials). Classification is based on error name/code/status only.
+ */
+export function classifyPriceFeedError(error: unknown): PriceFeedError {
+    if (error instanceof PriceFeedError) return error;
+
+    const record = (error ?? {}) as {
+        name?: unknown;
+        code?: unknown;
+        status?: unknown;
+        message?: unknown;
+    };
+    const name = typeof record.name === 'string' ? record.name : '';
+    const code = typeof record.code === 'string' ? record.code : '';
+    const status = typeof record.status === 'number' ? record.status : undefined;
+    const message = typeof record.message === 'string' ? record.message : '';
+
+    if (status === 401 || status === 403 || DENIED_HINT.test(code) || DENIED_HINT.test(name)) {
+        return new PriceFeedError('DENIED', 'Order book fetch denied by provider', false);
+    }
+    if (
+        name === 'AbortError' ||
+        name === 'TimeoutError' ||
+        TIMEOUT_HINT.test(code) ||
+        TIMEOUT_HINT.test(name) ||
+        TIMEOUT_HINT.test(message)
+    ) {
+        return new PriceFeedError('TIMEOUT', 'Order book fetch timed out', true);
+    }
+    if (name === 'SyntaxError' || code === 'MALFORMED') {
+        return new PriceFeedError('MALFORMED', 'Order book snapshot was malformed', false);
+    }
+    return new PriceFeedError('FETCH_FAILED', 'Order book fetch failed', true);
+}
+
+/** Validate that a fetched snapshot has the expected shape. */
+function assertSnapshotShape(book: unknown): asserts book is OrderBookSnapshot {
+    if (
+        !book ||
+        typeof book !== 'object' ||
+        !Array.isArray((book as OrderBookSnapshot).bids) ||
+        !Array.isArray((book as OrderBookSnapshot).asks)
+    ) {
+        throw new PriceFeedError('MALFORMED', 'Order book snapshot was malformed', false);
+    }
+}
+
 /**
  * Subscribe to ledger-close events and call `onUpdate` with a freshly
  * computed `EnrichedDexPriceResult` on every new ledger.
@@ -415,12 +644,14 @@ export function subscribeLedgerPriceFeed(
     const handler = async (ledger: LedgerEvent) => {
         try {
             const book = await fetcher.fetch();
+            assertSnapshotShape(book);
             onUpdate(computeEnrichedDexPrice(book));
         } catch (error) {
             // Swallow individual fetch errors; the stream stays alive.
-            // Surface them through onError so callers can alert on sustained failures.
+            // Surface a classified, non-leaking error so callers can alert on
+            // sustained failures (denied / timeout / malformed / retryable).
             try {
-                onError?.(error, ledger);
+                onError?.(classifyPriceFeedError(error), ledger);
             } catch {
                 // A misbehaving error handler must not break the feed.
             }

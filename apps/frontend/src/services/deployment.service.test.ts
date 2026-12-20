@@ -208,4 +208,84 @@ describe('DeploymentService', () => {
             expect(mockSupabase.delete).not.toHaveBeenCalled();
         });
     });
+
+    describe('getDeploymentStatus statusDetail', () => {
+        const row = (status: string, overrides: Record<string, unknown> = {}) => ({
+            id: 'dep-1',
+            status,
+            deployment_url: null,
+            repository_url: null,
+            vercel_deployment_id: null,
+            error_message: null,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:01:00Z',
+            deployed_at: null,
+            ...overrides,
+        });
+
+        it.each([
+            ['pending', { stage: 'pending', progress: 0 }],
+            ['generating', { stage: 'generating', progress: 20 }],
+            ['creating_repo', { stage: 'creating_repo', progress: 40 }],
+            ['pushing_code', { stage: 'pushing_code', progress: 60 }],
+            ['deploying', { stage: 'deploying', progress: 80 }],
+        ])('maps persisted status %s to its own stage', async (status, expected) => {
+            mockSupabase.single.mockResolvedValueOnce({ data: row(status), error: null });
+
+            const result = await deploymentService.getDeploymentStatus('dep-1', 'test-user-id');
+
+            expect(result?.statusDetail).toEqual(expected);
+            expect(result?.status).toBe(status);
+        });
+
+        it('returns the deployment URL for completed deployments', async () => {
+            mockSupabase.single.mockResolvedValueOnce({
+                data: row('completed', { deployment_url: 'https://app.vercel.app' }),
+                error: null,
+            });
+
+            const result = await deploymentService.getDeploymentStatus('dep-1', 'test-user-id');
+
+            expect(result?.statusDetail).toEqual({ stage: 'completed', url: 'https://app.vercel.app' });
+        });
+
+        it('returns the stored error message for failed deployments', async () => {
+            mockSupabase.single.mockResolvedValueOnce({
+                data: row('failed', { error_message: 'GitHub API rate limit exceeded' }),
+                error: null,
+            });
+
+            const result = await deploymentService.getDeploymentStatus('dep-1', 'test-user-id');
+
+            expect(result?.statusDetail).toEqual({ stage: 'failed', error: 'GitHub API rate limit exceeded' });
+        });
+
+        it('treats shared-but-never-persisted statuses as unavailable instead of guessing a stage', async () => {
+            mockSupabase.single.mockResolvedValueOnce({ data: row('validating'), error: null });
+
+            const result = await deploymentService.getDeploymentStatus('dep-1', 'test-user-id');
+
+            expect(result?.statusDetail).toEqual({ stage: 'failed', error: 'Deployment status is unavailable' });
+        });
+
+        it('does not echo malformed raw DB values into the detail', async () => {
+            mockSupabase.single.mockResolvedValueOnce({
+                data: row('internal-secret-state'),
+                error: null,
+            });
+
+            const result = await deploymentService.getDeploymentStatus('dep-1', 'test-user-id');
+
+            expect(result?.statusDetail).toEqual({ stage: 'failed', error: 'Deployment status is unavailable' });
+            expect(JSON.stringify(result?.statusDetail)).not.toContain('internal-secret-state');
+        });
+
+        it('returns null when the deployment is missing or not owned', async () => {
+            mockSupabase.single.mockResolvedValueOnce({ data: null, error: new Error('Not found') });
+
+            const result = await deploymentService.getDeploymentStatus('dep-1', 'other-user');
+
+            expect(result).toBeNull();
+        });
+    });
 });

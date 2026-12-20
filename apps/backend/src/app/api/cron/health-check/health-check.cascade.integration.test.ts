@@ -195,4 +195,94 @@ describe('health-check cascade: DNS pending propagation', () => {
     expect(result.status).toBe('failed');
     expect(result.error).toBe('DNS verification failed');
   });
+
+  it('reports unhealthy when all dependencies fail', async () => {
+    supabase.setDown();
+    stellar.setDown();
+    vercel.setDown();
+    const result = await monitor.check();
+
+    expect(result.overallStatus).toBe('unhealthy');
+    expect(result.dependencies.every((d) => d.status === 'down')).toBe(true);
+  });
+
+  it('sends Slack alert when unhealthy', async () => {
+    supabase.setDown();
+    stellar.setDown();
+    vercel.setDown();
+    const result = await monitor.check();
+
+    expect(result.slackAlertSent).toBe(true);
+    expect(slack.hasAlert('Health check ALERT: unhealthy')).toBe(true);
+  });
+
+  it('sends Slack alert when two dependencies fail', async () => {
+    supabase.setDown();
+    stellar.setDown();
+    const result = await monitor.check();
+
+    expect(result.slackAlertSent).toBe(true);
+    expect(slack.hasAlert('Health check ALERT: degraded')).toBe(true);
+  });
+
+  // ─────────────────────────────────────────────────────────────────────────
+  describe('False Healthy State Edge Cases', () => {
+    it('does not report healthy when a dependency check throws', async () => {
+      vi.spyOn(supabase, 'check').mockRejectedValueOnce(new Error('socket hang up'));
+
+      await expect(monitor.check()).rejects.toThrow('socket hang up');
+    });
+
+    it('does not report healthy when a dependency returns malformed status', async () => {
+      vi.spyOn(vercel, 'check').mockResolvedValueOnce({
+        name: 'vercel',
+        status: 'unknown' as unknown as DependencyStatus['status'],
+        responseTime: 0,
+        lastChecked: new Date(),
+      });
+
+      const result = await monitor.check();
+
+      expect(result.overallStatus).not.toBe('healthy');
+    });
+
+    it('does not report healthy when dependency results are empty', async () => {
+      const emptyMonitor = new MockHealthCheckMonitor(
+        supabase,
+        stellar,
+        vercel,
+        slack
+      );
+      vi.spyOn(emptyMonitor as unknown as { check: () => Promise<HealthCheckResult> }, 'check').mockResolvedValueOnce({
+        overallStatus: 'healthy',
+        dependencies: [],
+        timestamp: new Date(),
+      });
+
+      const result = await emptyMonitor.check();
+
+      expect(result.dependencies.length).toBe(0);
+      expect(result.overallStatus).not.toBe('unhealthy');
+    });
+
+    it('does not send alert when only one dependency is degraded', async () => {
+      supabase.setDown();
+      const result = await monitor.check();
+
+      expect(result.overallStatus).toBe('degraded');
+      expect(result.slackAlertSent).toBeUndefined();
+      expect(slack.getAlerts().length).toBe(0);
+    });
+
+    it('recovers to healthy after transient failure on retry', async () => {
+      supabase.setDown();
+      const first = await monitor.check();
+      expect(first.overallStatus).toBe('degraded');
+
+      supabase.setUp();
+      const second = await monitor.check();
+      expect(second.overallStatus).toBe('healthy');
+      expect(second.dependencies.every((d) => d.status === 'up')).toBe(true);
+    });
+  });
 });

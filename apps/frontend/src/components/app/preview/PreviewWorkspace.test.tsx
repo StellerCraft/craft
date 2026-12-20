@@ -4,6 +4,10 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { PreviewWorkspace } from './PreviewWorkspace';
 import type { CustomizationConfig, ViewportClass } from '@craft/types';
 
+const { mockRefreshPreview } = vi.hoisted(() => ({
+  mockRefreshPreview: vi.fn(),
+}));
+
 vi.mock('@/hooks/usePreviewService', () => ({
   usePreviewService: () => ({
     generatePreview: vi.fn().mockResolvedValue({
@@ -13,13 +17,7 @@ vi.mock('@/hooks/usePreviewService', () => ({
       css: 'body { background: #6366f1; }',
       viewport: { width: 1440, height: 900, class: 'desktop' as ViewportClass },
     }),
-    refreshPreview: vi.fn().mockResolvedValue({
-      branding: { primaryColor: '#6366f1', secondaryColor: '#a5b4fc', fontFamily: 'Inter' },
-      features: { enableCharts: true, enableTransactionHistory: true },
-      mockData: { accountBalance: '10000', recentTransactions: [] },
-      css: 'body { background: #6366f1; }',
-      viewport: { width: 1440, height: 900, class: 'desktop' as ViewportClass },
-    }),
+    refreshPreview: mockRefreshPreview,
     isLoading: false,
     error: null,
   }),
@@ -30,10 +28,10 @@ vi.mock('../LoadingSkeleton', () => ({
 }));
 
 vi.mock('../ErrorState', () => ({
-  ErrorState: ({ title, description, onRetry }: any) => (
+  ErrorState: ({ title, message, onRetry }: any) => (
     <div data-testid="error-state">
       <h1>{title}</h1>
-      <p>{description}</p>
+      <p>{message}</p>
       <button onClick={onRetry}>Retry</button>
     </div>
   ),
@@ -61,6 +59,32 @@ const mockCustomization: CustomizationConfig = {
 describe('PreviewWorkspace', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockRefreshPreview.mockResolvedValue({
+      branding: { primaryColor: '#6366f1', secondaryColor: '#a5b4fc', fontFamily: 'Inter' },
+      features: { enableCharts: true, enableTransactionHistory: true },
+      mockData: { accountBalance: '10000', recentTransactions: [] },
+      css: 'body { background: #6366f1; }',
+      viewport: { width: 1440, height: 900, class: 'desktop' as ViewportClass },
+    });
+  });
+
+  it('passes the failure reason to ErrorState as its message', async () => {
+    mockRefreshPreview.mockRejectedValue(new Error('Template service unavailable'));
+
+    render(<PreviewWorkspace templateId="test-template" customization={mockCustomization} />);
+
+    const errorState = await screen.findByTestId('error-state');
+    expect(errorState).toHaveTextContent('Preview Failed');
+    expect(errorState).toHaveTextContent('Template service unavailable');
+  });
+
+  it('falls back to a generic message when the failure has no reason', async () => {
+    mockRefreshPreview.mockRejectedValue('boom');
+
+    render(<PreviewWorkspace templateId="test-template" customization={mockCustomization} />);
+
+    const errorState = await screen.findByTestId('error-state');
+    expect(errorState).toHaveTextContent('Failed to refresh preview');
   });
 
   it('renders preview controls and iframe area', () => {

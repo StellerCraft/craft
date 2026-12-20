@@ -79,6 +79,48 @@ function mapJobDLQRecord(record: DLQRecord): UnifiedDLQEntry {
     };
 }
 
+// ── Tenant filter helpers ─────────────────────────────────────────────────────
+
+const MAX_TENANT_FILTER_LENGTH = 128;
+
+/**
+ * Parse and validate the optional `tenantId` query parameter.
+ *
+ * Returns `{ ok: true, tenantId }` where `tenantId` is `null` when the filter
+ * was not supplied, or `{ ok: false }` when the value is malformed (empty,
+ * whitespace-only, or exceeding the maximum length).
+ */
+function parseTenantFilter(
+    req: NextRequest
+): { ok: true; tenantId: string | null } | { ok: false } {
+    const raw = req.nextUrl.searchParams.get('tenantId');
+    if (raw === null) {
+        return { ok: true, tenantId: null };
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_TENANT_FILTER_LENGTH) {
+        return { ok: false };
+    }
+    return { ok: true, tenantId: trimmed };
+}
+
+/**
+ * Extract the tenant identifier associated with a webhook DLQ entry, if any.
+ * Webhook entries may carry a tenantId on the raw payload metadata.
+ */
+function getWebhookEntryTenantId(entry: DLQEntry): string | null {
+    const candidate = (entry as unknown as { tenantId?: unknown }).tenantId;
+    return typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
+}
+
+/**
+ * Extract the tenant identifier associated with a job DLQ record, if any.
+ */
+function getJobRecordTenantId(record: DLQRecord): string | null {
+    const candidate = (record as unknown as { tenant_id?: unknown }).tenant_id;
+    return typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
+}
+
 // ── Route handler ─────────────────────────────────────────────────────────────
 
 /**
@@ -86,6 +128,10 @@ function mapJobDLQRecord(record: DLQRecord): UnifiedDLQEntry {
  *
  * Returns a combined view of all DLQ entries from both sources, sorted
  * by createdAt descending (most recent failures first).
+ *
+ * Optional query parameter:
+ *   tenantId – restrict results to entries belonging to the given tenant.
+ *              Malformed values (empty/whitespace/too long) return 400.
  *
  * Response shape:
  * {
@@ -98,9 +144,18 @@ function mapJobDLQRecord(record: DLQRecord): UnifiedDLQEntry {
  *   }
  * }
  */
-export const GET = withRole('admin', async (_req: NextRequest) => {
+export const GET = withRole('admin', async (req: NextRequest) => {
+    const tenantFilter = parseTenantFilter(req);
+    if (!tenantFilter.ok) {
+        return NextResponse.json(
+            { error: 'Invalid tenantId filter' },
+            { status: 400 }
+        );
+    }
+    const tenantId = tenantFilter.tenantId;
+
     // Collect webhook DLQ entries (synchronous, in-memory)
-    const webhookEntries: UnifiedDLQEntry[] = webhookDLQ
+    let webhookEntries: UnifiedDLQEntry[] = webhookDLQ
         .list()
         .map(mapWebhookDLQEntry);
 
@@ -113,6 +168,16 @@ export const GET = withRole('admin', async (_req: NextRequest) => {
         // Surface the error as a partial response rather than failing the whole
         // request — the webhook DLQ is still valid and useful.
         console.error('[admin/dlq] Failed to fetch job DLQ entries:', err?.message);
+    }
+
+    // Apply tenant filter consistently across both sources.
+    if (tenantId !== null) {
+        webhookEntries = webhookEntries.filter(
+            (entry) => getWebhookEntryTenantId(entry.raw as DLQEntry) === tenantId
+        );
+        jobEntries = jobEntries.filter(
+            (entry) => getJobRecordTenantId(entry.raw as DLQRecord) === tenantId
+        );
     }
 
     const entries = [...webhookEntries, ...jobEntries].sort(

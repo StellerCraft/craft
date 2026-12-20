@@ -11,7 +11,11 @@ import type {
     CustomizationConfig
 } from '@craft/types';
 
-const KNOWN_STATUSES: readonly DeploymentStatusType[] = [
+// Statuses the deployments table CHECK constraint actually persists. 'validating' and
+// 'signing' exist in the shared union but are never written, so they are treated as malformed.
+type PersistedDeploymentStatus = Exclude<DeploymentStatusType, 'validating' | 'signing'>;
+
+const PERSISTED_DEPLOYMENT_STATUSES: readonly PersistedDeploymentStatus[] = [
     'pending',
     'generating',
     'creating_repo',
@@ -20,6 +24,10 @@ const KNOWN_STATUSES: readonly DeploymentStatusType[] = [
     'completed',
     'failed',
 ];
+
+function isPersistedDeploymentStatus(value: string): value is PersistedDeploymentStatus {
+    return (PERSISTED_DEPLOYMENT_STATUSES as readonly string[]).includes(value);
+}
 
 const DEFAULT_STATUS: DeploymentStatusType = 'pending';
 
@@ -376,7 +384,11 @@ export class DeploymentService {
         const normalizedErrorMessage = this.normalizeErrorMessage(deployment.error_message);
 
         // Build status detail based on current status
-        const statusDetail = this.buildStatusDetail(normalizedStatus, normalizedErrorMessage);
+        const statusDetail = this.buildStatusDetail(
+            normalizedStatus,
+            normalizedErrorMessage,
+            deployment.deployment_url
+        );
 
         return {
             id: deployment.id,
@@ -402,15 +414,21 @@ export class DeploymentService {
      * This provides progress metadata for UI consumers.
      */
     private buildStatusDetail(
-        status: DeploymentStatusType,
-        errorMessage: string | null
+        status: string,
+        errorMessage: string | null,
+        deploymentUrl: string | null
     ): DeploymentStatus {
-        if (status === 'completed') {
-            return { stage: 'completed', url: '' }; // URL will be filled by caller
+        if (!isPersistedDeploymentStatus(status)) {
+            // Malformed/unknown persisted value: never guess a stage or echo raw DB data.
+            return { stage: 'failed', error: 'Deployment status is unavailable' };
         }
 
         if (status === 'failed') {
             return { stage: 'failed', error: errorMessage || SAFE_ERROR_MESSAGE };
+        }
+
+        if (status === 'completed') {
+            return { stage: 'completed', url: deploymentUrl ?? '' };
         }
 
         // Map internal status to DeploymentStatus stage

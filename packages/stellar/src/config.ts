@@ -42,7 +42,10 @@ export function parseNetwork(raw: string | undefined): Network {
   if (normalised === 'testnet') {
     return 'testnet';
   }
-  console.warn(`Unrecognized STELLAR_NETWORK value: "${raw}". Expected 'mainnet' or 'testnet'. Defaulting to 'testnet'.`);
+  // Never log the raw value: it may contain sensitive or malformed input.
+  console.warn(
+    `Unrecognized STELLAR_NETWORK value (length ${raw.length}). Expected 'mainnet' or 'testnet'. Defaulting to 'testnet'.`
+  );
   return 'testnet';
 }
 
@@ -130,9 +133,13 @@ export function resolveStellarNetworkConfig(env: Record<string, string | undefin
   const network = parseNetwork(env.NEXT_PUBLIC_STELLAR_NETWORK);
   return {
     network,
-    horizonUrl: env.NEXT_PUBLIC_HORIZON_URL || HORIZON_URLS[network],
+    horizonUrl:
+      resolveHttpsOverride(env.NEXT_PUBLIC_HORIZON_URL, 'NEXT_PUBLIC_HORIZON_URL') ??
+      HORIZON_URLS[network],
     networkPassphrase: env.NEXT_PUBLIC_NETWORK_PASSPHRASE || NETWORK_PASSPHRASES[network],
-    sorobanRpcUrl: env.NEXT_PUBLIC_SOROBAN_RPC_URL || SOROBAN_RPC_URLS[network],
+    sorobanRpcUrl:
+      resolveHttpsOverride(env.NEXT_PUBLIC_SOROBAN_RPC_URL, 'NEXT_PUBLIC_SOROBAN_RPC_URL') ??
+      SOROBAN_RPC_URLS[network],
   };
 }
 
@@ -170,7 +177,7 @@ export function validateNetworkPassphrase(
  */
 export function getSorobanRpcUrl(network?: Network): string {
   return (
-    process.env.NEXT_PUBLIC_SOROBAN_RPC_URL ||
+    resolveHttpsOverride(process.env.NEXT_PUBLIC_SOROBAN_RPC_URL, 'NEXT_PUBLIC_SOROBAN_RPC_URL') ??
     SOROBAN_RPC_URLS[network ?? resolveNetwork()]
   );
 }

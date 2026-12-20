@@ -164,4 +164,53 @@ describe('useCustomizationStudio', () => {
 
     vi.useRealTimers();
   });
+
+  it('does not let a stale saved-reset overwrite a newer save in progress', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+
+    let postCount = 0;
+    let resolveSecond!: (res: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      if ((init as RequestInit)?.method === 'POST') {
+        postCount += 1;
+        if (postCount === 1) return Promise.resolve(new Response('{}', { status: 200 }));
+        return new Promise<Response>((resolve) => {
+          resolveSecond = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ customizationConfig: DRAFT_CONFIG }), { status: 200 }),
+      );
+    });
+
+    const { result } = renderHook(() => useCustomizationStudio(TEMPLATE_ID));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    // First save succeeds and schedules a 2 s reset back to idle.
+    await act(async () => {
+      await result.current.save();
+    });
+    expect(result.current.saveState).toBe('saved');
+
+    // Second save starts before that reset fires and stays in flight.
+    let second!: Promise<void>;
+    act(() => {
+      second = result.current.save();
+    });
+    expect(result.current.saveState).toBe('saving');
+
+    // Let the first save's reset window elapse while the second is pending.
+    await act(async () => {
+      vi.advanceTimersByTime(2500);
+    });
+    expect(result.current.saveState).toBe('saving');
+
+    await act(async () => {
+      resolveSecond(new Response('{}', { status: 200 }));
+      await second;
+    });
+    expect(result.current.saveState).toBe('saved');
+
+    vi.useRealTimers();
+  });
 });

@@ -28,6 +28,79 @@ const STELLAR_NETWORKS: Record<StellarNetworkConfig['network'], Omit<StellarNetw
     },
 };
 
+const SUPPORTED_NETWORKS: readonly StellarNetworkConfig['network'][] = [
+    'testnet',
+    'futurenet',
+    'mainnet',
+];
+
+export class StellarNetworkConfigError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'StellarNetworkConfigError';
+    }
+}
+
+function normalizeNetwork(
+    raw: string | undefined,
+): StellarNetworkConfig['network'] {
+    // Empty / unset values deterministically default to testnet.
+    if (raw === undefined) {
+        return 'testnet';
+    }
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed === '') {
+        return 'testnet';
+    }
+    if (!/^[a-z0-9-]+$/.test(trimmed)) {
+        throw new StellarNetworkConfigError(
+            'Invalid NEXT_PUBLIC_STELLAR_NETWORK value: expected a lowercase network identifier.',
+        );
+    }
+    if (!(SUPPORTED_NETWORKS as readonly string[]).includes(trimmed)) {
+        throw new StellarNetworkConfigError(
+            `Unsupported NEXT_PUBLIC_STELLAR_NETWORK value. Supported networks: ${SUPPORTED_NETWORKS.join(', ')}.`,
+        );
+    }
+    return trimmed as StellarNetworkConfig['network'];
+}
+
+function validateHttpsUrl(
+    raw: string | undefined,
+    fallback: string,
+    envVarName: string,
+): string {
+    if (raw === undefined || raw.trim() === '') {
+        return fallback;
+    }
+    const candidate = raw.trim();
+    let parsed: URL;
+    try {
+        parsed = new URL(candidate);
+    } catch {
+        // Do not echo the raw value: it may contain credentials or tokens.
+        throw new StellarNetworkConfigError(
+            `Invalid ${envVarName}: value must be a valid HTTPS URL.`,
+        );
+    }
+    if (parsed.protocol !== 'https:') {
+        throw new StellarNetworkConfigError(
+            `Invalid ${envVarName}: only HTTPS URLs are allowed.`,
+        );
+    }
+    if (!parsed.hostname) {
+        throw new StellarNetworkConfigError(
+            `Invalid ${envVarName}: URL must include a hostname.`,
+        );
+    }
+    if (parsed.username || parsed.password) {
+        throw new StellarNetworkConfigError(
+            `Invalid ${envVarName}: URL must not contain embedded credentials.`,
+        );
+    }
+    return parsed.toString();
+}
+
 function isHttpUrl(value: string): boolean {
     try {
         const { protocol } = new URL(value);
@@ -53,10 +126,7 @@ function pickUrl(fallback: string, ...candidates: Array<string | undefined>): st
 export function resolveStellarNetworkConfig(
     env: Record<string, string | undefined> = process.env,
 ): StellarNetworkConfig {
-    const requested = (env.NEXT_PUBLIC_STELLAR_NETWORK || 'testnet').toLowerCase();
-    const network: StellarNetworkConfig['network'] =
-        requested === 'mainnet' || requested === 'futurenet' ? requested : 'testnet';
-
+    const network = normalizeNetwork(env.NEXT_PUBLIC_STELLAR_NETWORK);
     const defaults = STELLAR_NETWORKS[network];
 
     // Documented/injected names come first (see .env.example and README).
@@ -65,15 +135,23 @@ export function resolveStellarNetworkConfig(
 
     return {
         network,
-        horizonUrl: pickUrl(
+        horizonUrl: validateHttpsUrl(
+            pickUrl(
+                defaults.horizonUrl,
+                env.NEXT_PUBLIC_HORIZON_URL,
+                env.NEXT_PUBLIC_STELLAR_HORIZON_URL,
+            ),
             defaults.horizonUrl,
-            env.NEXT_PUBLIC_HORIZON_URL,
-            env.NEXT_PUBLIC_STELLAR_HORIZON_URL,
+            'NEXT_PUBLIC_STELLAR_HORIZON_URL',
         ),
-        sorobanRpcUrl: pickUrl(
+        sorobanRpcUrl: validateHttpsUrl(
+            pickUrl(
+                defaults.sorobanRpcUrl,
+                env.NEXT_PUBLIC_SOROBAN_RPC_URL,
+                env.NEXT_PUBLIC_STELLAR_SOROBAN_RPC_URL,
+            ),
             defaults.sorobanRpcUrl,
-            env.NEXT_PUBLIC_SOROBAN_RPC_URL,
-            env.NEXT_PUBLIC_STELLAR_SOROBAN_RPC_URL,
+            'NEXT_PUBLIC_STELLAR_SOROBAN_RPC_URL',
         ),
         networkPassphrase: passphrase || defaults.networkPassphrase,
     };

@@ -19,12 +19,7 @@ import {
 } from './auth-utils.ts';
 import { repairUserStateConsistency } from './consistency-validators.ts';
 import { recoverPartialSignupSync } from './partial-sync-recovery.ts';
-
-interface SignUpRequest {
-  email: string;
-  password: string;
-  metadata?: Record<string, unknown>;
-}
+import { buildProfileRecord, validateSignUpRequest } from './sign-up-validation.ts';
 
 interface SignUpResponse {
   userId: string;
@@ -59,9 +54,9 @@ async function handleSignUp(req: Request): Promise<Response> {
     };
 
     // Parse request body
-    let body: SignUpRequest;
+    let rawBody: unknown;
     try {
-      body = await req.json();
+      rawBody = await req.json();
     } catch {
       return new Response(
         JSON.stringify(
@@ -74,59 +69,34 @@ async function handleSignUp(req: Request): Promise<Response> {
       );
     }
 
-    // Validate input
-    if (!body.email || !body.password) {
+    // Validate input (shape, email, password strength, metadata)
+    const validation = validateSignUpRequest(rawBody);
+    if (!validation.ok) {
       return new Response(
         JSON.stringify(
           createAuthResponse(false, context, undefined, {
-            code: 'MISSING_FIELDS',
-            message: 'Email and password are required',
+            code: validation.code,
+            message: validation.message,
           })
         ),
         { status: 400, headers: { 'Content-Type': 'application/json' } }
       );
     }
-
-    // Validate email format
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(body.email)) {
-      return new Response(
-        JSON.stringify(
-          createAuthResponse(false, context, undefined, {
-            code: 'INVALID_EMAIL',
-            message: 'Invalid email format',
-          })
-        ),
-        { status: 400, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-
-    // Validate password strength
-    if (body.password.length < 8) {
-      return new Response(
-        JSON.stringify(
-          createAuthResponse(false, context, undefined, {
-            code: 'WEAK_PASSWORD',
-            message: 'Password must be at least 8 characters long',
-          })
-        ),
-        { status: 400, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
+    const { email, password, metadata } = validation.value;
 
     // Create user in regional Supabase instance
     const supabase = getRegionalSupabaseAdmin(region);
     const { data: authData, error: authError } = await supabase.auth.admin.createUser({
-      email: body.email,
-      password: body.password,
+      email,
+      password,
       email_confirm: true,
-      user_metadata: body.metadata || {},
+      user_metadata: metadata,
     });
 
     if (authError || !authData.user) {
       await logAuthEvent(null, 'failure', region, requestId, {
         reason: authError?.message || 'Unknown error',
-        email: body.email,
+        email,
       });
 
       return new Response(
@@ -142,13 +112,8 @@ async function handleSignUp(req: Request): Promise<Response> {
 
     // Create user profile in the local region
     const userId = authData.user.id;
-    const { error: profileError } = await supabase.from('profiles').insert({
-      id: userId,
-      subscription_tier: 'free',
-      created_at: new Date().toISOString(),
-      region,
-      ...body.metadata,
-    });
+    const profile = buildProfileRecord(userId, region, new Date().toISOString(), metadata);
+    const { error: profileError } = await supabase.from('profiles').insert(profile);
 
     if (profileError) {
       // Clean up user if profile creation fails
@@ -171,17 +136,7 @@ async function handleSignUp(req: Request): Promise<Response> {
     }
 
     // Sync profile to other regions for consistency
-    const syncResult = await syncUserProfileAcrossRegions(
-      userId,
-      body.email,
-      region,
-      {
-        subscription_tier: 'free',
-        created_at: new Date().toISOString(),
-        region,
-        ...body.metadata,
-      }
-    );
+    const syncResult = await syncUserProfileAcrossRegions(userId, email, region, profile);
 
     if (!syncResult.synced) {
       await recoverPartialSignupSync(
@@ -198,7 +153,7 @@ async function handleSignUp(req: Request): Promise<Response> {
 
     // Log successful signup (includes sync outcome so operators have full picture)
     await logAuthEvent(userId, 'signup', region, requestId, {
-      email: body.email,
+      email,
       syncRegionTimings: syncResult.regionTimings,
       syncSucceeded: syncResult.synced,
       ...(syncResult.synced ? {} : { syncErrors: syncResult.errors }),
@@ -207,12 +162,12 @@ async function handleSignUp(req: Request): Promise<Response> {
     // Create session
     const { data: sessionData, error: sessionError } = await supabase.auth.admin.generateLink({
       type: 'magiclink',
-      email: body.email,
+      email,
     });
 
     const responseData: SignUpResponse = {
       userId,
-      email: body.email,
+      email,
       createdAt: new Date().toISOString(),
     };
 

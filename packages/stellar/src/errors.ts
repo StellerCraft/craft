@@ -37,7 +37,12 @@ export type StellarErrorCode =
   | 'SOROBAN_RESOURCE_LIMIT_EXCEEDED'
   | 'SOROBAN_STORAGE_ERROR'
   | 'SOROBAN_AUTH_ERROR'
-  | 'SOROBAN_WASM_ERROR';
+  | 'SOROBAN_WASM_ERROR'
+  | 'SOROBAN_NETWORK_MISMATCH'
+  | 'SOROBAN_INVALID_ADDRESS'
+  | 'SOROBAN_ACCESS_DENIED'
+  | 'SOROBAN_NETWORK_TIMEOUT'
+  | 'SOROBAN_NETWORK_ERROR';
 
 /**
  * Parsed Stellar error with code and user-friendly information.
@@ -633,6 +638,87 @@ const ERROR_GUIDANCE_MAP: Record<StellarErrorCode, StellarErrorGuidance> = {
       { label: 'WASM Debugging', url: 'https://developers.stellar.org/docs/smart-contracts/debugging' },
     ],
   },
+  SOROBAN_NETWORK_MISMATCH: {
+    template: {
+      title: 'Soroban Network Mismatch',
+      message: 'The Soroban address or transaction targets a different network than the configured one.',
+      retryable: false,
+    },
+    steps: [
+      'Verify the configured network passphrase matches the target network',
+      'Check that the contract address belongs to the configured network',
+      'Re-sign the transaction with the correct network passphrase',
+      'Confirm the RPC endpoint serves the intended network',
+    ],
+    links: [
+      { label: 'Network Passphrases', url: 'https://developers.stellar.org/docs/learn/concepts/networks' },
+      { label: 'Soroban Networks', url: 'https://developers.stellar.org/docs/smart-contracts/getting-started/setup' },
+    ],
+  },
+  SOROBAN_INVALID_ADDRESS: {
+    template: {
+      title: 'Invalid Soroban Address',
+      message: 'The Soroban contract or account address is malformed or not valid for this network.',
+      retryable: false,
+    },
+    steps: [
+      'Verify the address is a valid Soroban contract (C…) or account (G…) strkey',
+      'Ensure there are no typos, extra whitespace, or truncation',
+      'Confirm the address belongs to the configured network',
+      'Validate the address with the Stellar SDK before submitting',
+    ],
+    links: [
+      { label: 'Soroban Addresses', url: 'https://developers.stellar.org/docs/smart-contracts/getting-started/setup' },
+    ],
+  },
+  SOROBAN_ACCESS_DENIED: {
+    template: {
+      title: 'Soroban Access Denied',
+      message: 'The request to the Soroban network was denied. The caller lacks the required authorization.',
+      retryable: false,
+    },
+    steps: [
+      'Verify the signing account has the required permissions',
+      'Check that the contract authorization entries are present and valid',
+      'Confirm the RPC endpoint allows the requested operation',
+      'Review the contract access control configuration',
+    ],
+    links: [
+      { label: 'Authorization', url: 'https://developers.stellar.org/docs/smart-contracts/authorization' },
+    ],
+  },
+  SOROBAN_NETWORK_TIMEOUT: {
+    template: {
+      title: 'Soroban Network Timeout',
+      message: 'The Soroban network request timed out. The RPC endpoint may be slow or unreachable.',
+      retryable: true,
+    },
+    steps: [
+      'Check your network connectivity and the RPC endpoint status',
+      'Retry the request with exponential backoff',
+      'Increase the request timeout if the network is congested',
+      'Try an alternative Soroban RPC endpoint',
+    ],
+    links: [
+      { label: 'Soroban RPC', url: 'https://developers.stellar.org/docs/data/apis/rpc' },
+    ],
+  },
+  SOROBAN_NETWORK_ERROR: {
+    template: {
+      title: 'Soroban Network Error',
+      message: 'A transient network error occurred while communicating with the Soroban network.',
+      retryable: true,
+    },
+    steps: [
+      'Check your internet connection and the RPC endpoint URL',
+      'Retry the request after a short delay',
+      'Verify the RPC endpoint is reachable and healthy',
+      'Use an alternative Soroban RPC endpoint if the issue persists',
+    ],
+    links: [
+      { label: 'Soroban RPC', url: 'https://developers.stellar.org/docs/data/apis/rpc' },
+    ],
+  },
 };
 
 /**
@@ -687,6 +773,146 @@ function categorizeSorobanError(text: string): {
 }
 
 /**
+ * Categorize Soroban network-layer failures (address validation, network
+ * mismatch, denied access, timeouts, and transient network errors) from an
+ * arbitrary text blob.
+ *
+ * Returns `null` when the text does not describe a Soroban network-layer
+ * failure, so callers can fall back to contract-level categorization.
+ *
+ * @param text - Any string that might contain a Soroban network error
+ * @returns The categorized error, or `null` when not a Soroban network failure
+ */
+function categorizeSorobanNetworkError(text: string): {
+  errorCode: StellarErrorCode;
+  title: string;
+  message: string;
+  retryable: boolean;
+} | null {
+  const lower = text.toLowerCase();
+
+  // Network mismatch (passphrase / network id mismatch) — non-retryable.
+  if (
+    lower.includes('network mismatch') ||
+    lower.includes('network passphrase') ||
+    lower.includes('wrong network') ||
+    lower.includes('network id mismatch') ||
+    lower.includes('soroban network mismatch')
+  ) {
+    const g = ERROR_GUIDANCE_MAP.SOROBAN_NETWORK_MISMATCH.template;
+    return {
+      errorCode: 'SOROBAN_NETWORK_MISMATCH',
+      title: g.title,
+      message: g.message,
+      retryable: g.retryable,
+    };
+  }
+
+  // Invalid / malformed Soroban address — non-retryable.
+  if (
+    lower.includes('invalid soroban address') ||
+    lower.includes('malformed soroban address') ||
+    lower.includes('invalid contract address') ||
+    lower.includes('invalid contract id') ||
+    lower.includes('invalid strkey') ||
+    lower.includes('invalid address') ||
+    lower.includes('address is invalid')
+  ) {
+    const g = ERROR_GUIDANCE_MAP.SOROBAN_INVALID_ADDRESS.template;
+    return {
+      errorCode: 'SOROBAN_INVALID_ADDRESS',
+      title: g.title,
+      message: g.message,
+      retryable: g.retryable,
+    };
+  }
+
+  // Denied access / unauthorized — non-retryable.
+  if (
+    lower.includes('access denied') ||
+    lower.includes('permission denied') ||
+    lower.includes('unauthorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('not authorized')
+  ) {
+    const g = ERROR_GUIDANCE_MAP.SOROBAN_ACCESS_DENIED.template;
+    return {
+      errorCode: 'SOROBAN_ACCESS_DENIED',
+      title: g.title,
+      message: g.message,
+      retryable: g.retryable,
+    };
+  }
+
+  // Timeouts — retryable.
+  if (
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnreset') ||
+    lower.includes('deadline exceeded')
+  ) {
+    const g = ERROR_GUIDANCE_MAP.SOROBAN_NETWORK_TIMEOUT.template;
+    return {
+      errorCode: 'SOROBAN_NETWORK_TIMEOUT',
+      title: g.title,
+      message: g.message,
+      retryable: g.retryable,
+    };
+  }
+
+  // Transient network errors — retryable.
+  if (
+    lower.includes('network error') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('enotfound') ||
+    lower.includes('ehostunreach') ||
+    lower.includes('econnrefused') ||
+    lower.includes('econnaborted') ||
+    lower.includes('service unavailable') ||
+    lower.includes('bad gateway') ||
+    lower.includes('gateway timeout')
+  ) {
+    const g = ERROR_GUIDANCE_MAP.SOROBAN_NETWORK_ERROR.template;
+    return {
+      errorCode: 'SOROBAN_NETWORK_ERROR',
+      title: g.title,
+      message: g.message,
+      retryable: g.retryable,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Redact potentially sensitive values (credentials, tokens, secrets, raw
+ * provider payloads) from an error details string before it is surfaced.
+ *
+ * Keeps the message useful for debugging while ensuring secrets never leak
+ * into logs or API responses.
+ *
+ * @param details - Raw error details string
+ * @returns Sanitized details string
+ */
+function sanitizeErrorDetails(details: string): string {
+  // Redact common credential/secret patterns.
+  let sanitized = details
+    .replace(/(authorization\s*[:=]\s*)(bearer\s+)?[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+    .replace(/((?:api[_-]?key|secret|token|password|passphrase)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(/(sk|rk)_(live|test)_[A-Za-z0-9]+/g, '[REDACTED]');
+
+  // Truncate overly long payloads (e.g. raw RPC/Horizon response bodies).
+  const MAX_DETAILS_LENGTH = 500;
+  if (sanitized.length > MAX_DETAILS_LENGTH) {
+    sanitized = sanitized.slice(0, MAX_DETAILS_LENGTH) + '…';
+  }
+
+  return sanitized;
+}
+
+/**
  * Parse a Stellar SDK error or Horizon response error into a structured error object.
  *
  * @param error - The error to parse (can be Error, string, or object)
@@ -726,8 +952,17 @@ export function parseStellarError(
       resultCode = resultCodeMatch[1];
     }
 
+    // Check for Soroban network-layer failures FIRST so they are not
+    // misclassified as generic connection/network errors.
+    const sorobanNetwork = categorizeSorobanNetworkError(errorMessage);
+    if (sorobanNetwork) {
+      title = sorobanNetwork.title;
+      message = sorobanNetwork.message;
+      retryable = sorobanNetwork.retryable;
+      errorCode = sorobanNetwork.errorCode;
+    }
     // Check for network/timeout errors FIRST, before broad contract check
-    if (
+    else if (
       errorMessage.includes('timeout') ||
       errorMessage.includes('ETIMEDOUT') ||
       errorMessage.includes('ECONNRESET')
@@ -855,20 +1090,34 @@ export function parseStellarError(
       // Circular structure — the named fields above are still covered.
     }
 
-    const structuredSoroban = categorizeSorobanError(sorobanText);
-    if (structuredSoroban) {
-      title = structuredSoroban.title;
-      message = structuredSoroban.message;
-      retryable = structuredSoroban.retryable;
-      resultCode = structuredSoroban.resultCode;
-      errorCode = structuredSoroban.errorCode;
+    const structuredSorobanNetwork = categorizeSorobanNetworkError(sorobanText);
+    if (structuredSorobanNetwork) {
+      title = structuredSorobanNetwork.title;
+      message = structuredSorobanNetwork.message;
+      retryable = structuredSorobanNetwork.retryable;
+      errorCode = structuredSorobanNetwork.errorCode;
+    } else {
+      const structuredSoroban = categorizeSorobanError(sorobanText);
+      if (structuredSoroban) {
+        title = structuredSoroban.title;
+        message = structuredSoroban.message;
+        retryable = structuredSoroban.retryable;
+        resultCode = structuredSoroban.resultCode;
+        errorCode = structuredSoroban.errorCode;
+      }
     }
   }
   // Handle string errors
   else if (typeof error === 'string') {
     details = error;
 
-    if (error.includes('timeout')) {
+    const stringSorobanNetwork = categorizeSorobanNetworkError(error);
+    if (stringSorobanNetwork) {
+      title = stringSorobanNetwork.title;
+      message = stringSorobanNetwork.message;
+      retryable = stringSorobanNetwork.retryable;
+      errorCode = stringSorobanNetwork.errorCode;
+    } else if (error.includes('timeout')) {
       errorCode = 'CONNECTION_TIMEOUT';
     } else if (error.includes('Network') || error.includes('ENOTFOUND')) {
       errorCode = 'NETWORK_ERROR';
@@ -889,6 +1138,11 @@ export function parseStellarError(
       message = guidance.template.message;
       retryable = guidance.template.retryable;
     }
+  }
+
+  // Never leak raw provider payloads or secrets through the details field.
+  if (details !== undefined) {
+    details = sanitizeErrorDetails(details);
   }
 
   return {

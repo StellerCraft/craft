@@ -1,4 +1,4 @@
-import { SorobanRpc, Contract, Transaction, TransactionBuilder, BASE_FEE, xdr, hash, StrKey } from 'stellar-sdk';
+import { SorobanRpc, Contract, Transaction, TransactionBuilder, BASE_FEE, xdr, hash, StrKey, Networks } from 'stellar-sdk';
 import { config, getSorobanRpcUrl, getNetworkPassphrase } from './config';
 import { parseStellarError } from './errors';
 
@@ -25,6 +25,125 @@ export interface WasmValidationResult {
     size?: number;
     maxSize: number;
     error?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Network Identifier Validation & Normalization (#1636)
+// ---------------------------------------------------------------------------
+//
+// Soroban helpers accept network identifiers (passphrases or well-known
+// network names) from callers. To keep behavior deterministic and secure we
+// normalize every identifier to a canonical passphrase before use and reject
+// empty, malformed, or unsupported values with a structured `AppError`.
+//
+// Supported inputs:
+//   - Canonical passphrases: Networks.PUBLIC, Networks.TESTNET,
+//     Networks.FUTURENET, Networks.SANDBOX
+//   - Case-insensitive aliases: 'public'/'mainnet', 'testnet', 'futurenet',
+//     'sandbox'
+//
+// Anything else is rejected. Raw provider payloads and secrets are never
+// included in error messages.
+// ---------------------------------------------------------------------------
+
+/** Canonical passphrase -> accepted aliases (lower-cased). */
+const NETWORK_ALIASES: ReadonlyArray<{ passphrase: string; aliases: readonly string[] }> = [
+    { passphrase: Networks.PUBLIC, aliases: ['public', 'mainnet', 'pubnet'] },
+    { passphrase: Networks.TESTNET, aliases: ['testnet', 'test'] },
+    { passphrase: Networks.FUTURENET, aliases: ['futurenet', 'future'] },
+    { passphrase: Networks.SANDBOX, aliases: ['sandbox'] },
+];
+
+/** Maximum accepted length for a network identifier (guards against abuse). */
+const MAX_NETWORK_ID_LENGTH = 256;
+
+export type NetworkValidationResult =
+    | { ok: true; passphrase: string }
+    | { ok: false; error: AppError };
+
+/**
+ * Validate and normalize a Soroban network identifier.
+ *
+ * Accepts a canonical Stellar network passphrase or a well-known alias
+ * (case-insensitive) and returns the canonical passphrase. Empty, malformed,
+ * or unsupported identifiers produce a structured `AppError` with a stable
+ * `code` so callers can branch deterministically.
+ *
+ * @param network - Network passphrase or alias (e.g. 'testnet', Networks.PUBLIC)
+ * @returns `{ ok: true, passphrase }` or `{ ok: false, error: AppError }`
+ */
+export function normalizeNetworkIdentifier(network: unknown): NetworkValidationResult {
+    if (typeof network !== 'string') {
+        return {
+            ok: false,
+            error: {
+                status: 400,
+                code: 'INVALID_NETWORK',
+                message: 'Network identifier must be a string',
+            },
+        };
+    }
+
+    const trimmed = network.trim();
+    if (trimmed.length === 0) {
+        return {
+            ok: false,
+            error: {
+                status: 400,
+                code: 'INVALID_NETWORK',
+                message: 'Network identifier must not be empty',
+            },
+        };
+    }
+
+    if (trimmed.length > MAX_NETWORK_ID_LENGTH) {
+        return {
+            ok: false,
+            error: {
+                status: 400,
+                code: 'INVALID_NETWORK',
+                message: 'Network identifier is too long',
+            },
+        };
+    }
+
+    // Reject control characters / whitespace-only identifiers deterministically.
+    if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+        return {
+            ok: false,
+            error: {
+                status: 400,
+                code: 'INVALID_NETWORK',
+                message: 'Network identifier contains invalid characters',
+            },
+        };
+    }
+
+    const lower = trimmed.toLowerCase();
+
+    for (const entry of NETWORK_ALIASES) {
+        if (entry.passphrase === trimmed || entry.aliases.includes(lower)) {
+            return { ok: true, passphrase: entry.passphrase };
+        }
+    }
+
+    return {
+        ok: false,
+        error: {
+            status: 400,
+            code: 'UNSUPPORTED_NETWORK',
+            message: 'Unsupported network identifier',
+        },
+    };
+}
+
+/**
+ * Resolve the active network passphrase, validating it before use.
+ * Falls back to the configured passphrase when no override is supplied.
+ */
+function resolveNetworkPassphrase(network?: unknown): NetworkValidationResult {
+    const candidate = network === undefined ? getNetworkPassphrase() : network;
+    return normalizeNetworkIdentifier(candidate);
 }
 
 /**
@@ -476,30 +595,23 @@ export async function buildFeeBumpTransaction(
 // ---------------------------------------------------------------------------
 
 /**
- * Derive a deterministic Soroban contract address from the deployer's public
- * key, a 32-byte salt, and the contract's 32-byte WASM hash.
- *
- * The address is produced by SHA-256 hashing the concatenation of the three
- * inputs and encoding the result as a Stellar contract StrKey (C…).
- *
- * @param deployer   - Stellar G-key of the deploying account
- * @param salt       - 32-byte salt as a hex string or Buffer
- * @param wasmHash   - 32-byte WASM hash as a hex string or Buffer
- * @returns          Contract address as a C… StrKey (56 chars)
- * @throws           When salt or wasmHash is not exactly 32 bytes
- */
-/**
  * Derives a Soroban contract address from its deployment parameters.
  * The network passphrase is bound into the derivation to ensure that
  * identical deployer/salt/wasmHash combinations produce different
  * addresses on different networks (testnet vs. mainnet), preventing
  * cross-network address collisions.
  *
+ * The network identifier is validated and normalized before use so that
+ * aliases (e.g. 'testnet') and canonical passphrases produce identical,
+ * deterministic addresses, while empty/malformed/unsupported identifiers
+ * are rejected with a structured error.
+ *
  * @param deployer - Stellar G-key of the deploying account
  * @param salt - 32-byte salt as a hex string or Buffer
  * @param wasmHash - 32-byte WASM hash as a hex string or Buffer
- * @param networkPassphrase - Network passphrase (e.g., Networks.PUBLIC or Networks.TESTNET)
+ * @param networkPassphrase - Network passphrase or alias (e.g., Networks.PUBLIC or 'testnet')
  * @returns Contract address in C... StrKey format
+ * @throws Error when the network identifier is invalid/unsupported or inputs are malformed
  */
 export function deriveContractAddress(
     deployer: string,
@@ -507,6 +619,11 @@ export function deriveContractAddress(
     wasmHash: string | Buffer,
     networkPassphrase: string,
 ): string {
+    const network = normalizeNetworkIdentifier(networkPassphrase);
+    if (!network.ok) {
+        throw new Error(network.error.message);
+    }
+
     const saltBytes = Buffer.isBuffer(salt) ? salt : Buffer.from(salt as string, 'hex');
     const wasmBytes = Buffer.isBuffer(wasmHash) ? wasmHash : Buffer.from(wasmHash as string, 'hex');
 
@@ -514,7 +631,7 @@ export function deriveContractAddress(
     if (wasmBytes.length !== 32) throw new Error('wasmHash must be 32 bytes');
 
     const deployerBytes = StrKey.decodeEd25519PublicKey(deployer);
-    const networkBytes = hash(Buffer.from(networkPassphrase, 'utf-8'));
+    const networkBytes = hash(Buffer.from(network.passphrase, 'utf-8'));
     const preimage = Buffer.concat([networkBytes, deployerBytes, saltBytes, wasmBytes]);
     const contractId = hash(preimage);
     return StrKey.encodeContract(contractId);
@@ -524,11 +641,14 @@ export function deriveContractAddress(
  * Verify that a deployed contract address matches what would be derived from
  * the given deployer, salt, WASM hash, and network.
  *
+ * Returns `false` (rather than throwing) for malformed or unsupported network
+ * identifiers so callers can treat verification failures uniformly.
+ *
  * @param deployer  - Stellar G-key of the deploying account
  * @param salt      - 32-byte salt as a hex string or Buffer
  * @param wasmHash  - 32-byte WASM hash as a hex string or Buffer
  * @param deployed  - Contract address to verify (C… StrKey)
- * @param networkPassphrase - Network passphrase (e.g., Networks.PUBLIC or Networks.TESTNET)
+ * @param networkPassphrase - Network passphrase or alias (e.g., Networks.PUBLIC or 'testnet')
  * @returns         `true` when the address matches the derivation on the specified network
  */
 export function verifyContractAddress(
@@ -538,7 +658,11 @@ export function verifyContractAddress(
     deployed: string,
     networkPassphrase: string,
 ): boolean {
-    return deriveContractAddress(deployer, salt, wasmHash, networkPassphrase) === deployed;
+    try {
+        return deriveContractAddress(deployer, salt, wasmHash, networkPassphrase) === deployed;
+    } catch {
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -681,3 +805,175 @@ export async function dryRunWithForecast(
         return { ok: false, error: parsed.message };
     }
 }
+
+// ---------------------------------------------------------------------------
+// Network-aware RPC helpers (#1636)
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolve the RPC client for a given network identifier.
+ *
+ * Validates the network before returning a client so callers cannot
+ * accidentally issue RPC calls against an unsupported or malformed network.
+ * When the requested network matches the configured network, the shared
+ * `sorobanClient` is reused; otherwise a dedicated client is created.
+ *
+ * @param network - Optional network passphrase or alias. Defaults to the configured network.
+ * @returns `{ ok: true, client, passphrase }` or `{ ok: false, error: AppError }`
+ */
+export function getSorobanClientForNetwork(
+    network?: unknown,
+): { ok: true; client: SorobanRpc.Server; passphrase: string } | { ok: false; error: AppError } {
+    const resolved = resolveNetworkPassphrase(network);
+    if (!resolved.ok) {
+        return resolved;
+    }
+
+    if (resolved.passphrase === getNetworkPassphrase()) {
+        return { ok: true, client: sorobanClient, passphrase: resolved.passphrase };
+    }
+
+    // Non-default network: construct a client bound to the configured RPC URL.
+    // The RPC URL is network-specific in deployment, so we only allow this when
+    // the caller explicitly requested a supported network.
+    return {
+        ok: true,
+        client: new SorobanRpc.Server(getSorobanRpcUrl(), { allowHttp: false }),
+        passphrase: resolved.passphrase,
+    };
+}
+
+/**
+ * Map an unknown error into a structured `AppError` suitable for API responses.
+ *
+ * Never includes raw provider payloads or secrets: only the parsed, user-safe
+ * message and a stable code/status are returned.
+ */
+export function toSorobanAppError(raw: unknown): AppError {
+    const parsed = parseStellarError(raw);
+    const code = parsed.code;
+
+    let status: number | undefined;
+    if (code === 'RATE_LIMITED') {
+        status = 429;
+    } else if (code === 'CONNECTION_TIMEOUT' || code === 'NETWORK_ERROR') {
+        status = 504;
+    } else if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') {
+        status = 403;
+    } else if (parsed.retryable) {
+        status = undefined;
+    } else {
+        status = 400;
+    }
+
+    return {
+        status,
+        code,
+        message: parsed.message,
+    };
+}
+
+/**
+ * Invoke a contract method on an explicitly specified network.
+ *
+ * Validates and normalizes the network identifier before issuing any RPC call.
+ * Returns a structured `AppError` for invalid/unsupported networks, denied
+ * authorization, timeouts, and retryable network failures.
+ *
+ * @param contractId - The contract address (C...)
+ * @param method - The contract method name
+ * @param args - XDR-encoded method arguments
+ * @param sourcePublicKey - The source account public key
+ * @param network - Network passphrase or alias
+ * @param _simulate - Optional override for simulateContractCall (for testing)
+ */
+export async function invokeContractMethodOnNetwork(
+    contractId: string,
+    method: string,
+    args: xdr.ScVal[],
+    sourcePublicKey: string,
+    network: unknown,
+    _simulate: typeof simulateContractCall = simulateContractCall,
+): Promise<InvokeContractResult> {
+    const resolved = normalizeNetworkIdentifier(network);
+    if (!resolved.ok) {
+        return { ok: false, error: resolved.error };
+    }
+
+    try {
+        const result = await _simulate(contractId, method, args, sourcePublicKey);
+        return { ok: true, result };
+    } catch (raw: unknown) {
+        return { ok: false, error: toSorobanAppError(raw) };
+    }
+}
+
+/**
+ * Simulate a contract call with explicit network validation.
+ *
+ * Validates the network identifier before delegating to `simulateContractCall`.
+ * Throws a structured error (with a stable `code`) for invalid networks so
+ * callers can map it via `toSorobanAppError`.
+ */
+export async function simulateContractCallOnNetwork(
+    contractId: string,
+    method: string,
+    args: xdr.ScVal[],
+    sourcePublicKey: string,
+    network: unknown,
+    options: { skipCache?: boolean } = {},
+): Promise<SorobanRpc.Api.SimulateTransactionResponse> {
+    const resolved = normalizeNetworkIdentifier(network);
+    if (!resolved.ok) {
+        const err = new Error(resolved.error.message) as Error & { code?: string; status?: number };
+        err.code = resolved.error.code;
+        err.status = resolved.error.status;
+        throw err;
+    }
+
+    return simulateContractCall(contractId, method, args, sourcePublicKey, options);
+}
+
+/**
+ * Retry a Soroban RPC operation with bounded exponential backoff.
+ *
+ * Retries only on retryable errors (timeouts, rate limits, transient network
+ * failures). Non-retryable errors (e.g. denied authorization, malformed input)
+ * are surfaced immediately. The final failure is mapped to a structured
+ * `AppError` without leaking raw provider payloads.
+ *
+ * @param operation - Async operation to execute
+ * @param options - Retry configuration
+ */
+export async function withSorobanRetry<T>(
+    operation: () => Promise<T>,
+    options: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number } = {},
+): Promise<InvokeContractResult<T>> {
+    const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
+    const baseDelayMs = Math.max(0, options.baseDelayMs ?? 100);
+    const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 1_000);
+
+    let lastError: AppError | undefined;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            const result = await operation();
+            return { ok: true, result };
+        } catch (raw: unknown) {
+            const parsed = parseStellarError(raw);
+            lastError = toSorobanAppError(raw);
+
+            if (!parsed.retryable || attempt === maxAttempts) {
+                return { ok: false, error: lastError };
+            }
+
+            const delay = Math.min(baseDelayMs * 2 ** (attempt - 1), maxDelayMs);
+            await new Promise((r) => setTimeout(r, delay));
+        }
+    }
+
+    return {
+        ok: false,
+        error: lastError ?? {
+            status: 500,
+            code: '

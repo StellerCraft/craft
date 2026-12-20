@@ -191,7 +191,7 @@ curl --fail-with-body -X POST "$SUPABASE_URL/functions/v1/regional-auth-reconcil
   -H "Authorization: Bearer $REGIONAL_AUTH_RECONCILIATION_TOKEN"
 ```
 
-The function retries up to 100 pending records per region per request and reports the scanned, repaired, and still-pending counts. Repeat the request while `pending` is nonzero; records that remain incomplete stay marked for retry.
+The function retries up to 100 pending records per region per request, least-recently-attempted first (never-attempted records go first), and reports the scanned, repaired, and still-pending counts. Repeat the request while `pending` is nonzero; records that remain incomplete stay marked for retry and are revisited after records that have not yet been attempted, so every pending record is reached across repeated requests.
 
 ### Handle Region Failover
 

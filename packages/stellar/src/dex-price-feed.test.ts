@@ -320,3 +320,140 @@ describe('detectOutliers – self-masking regression (#1109)', () => {
         expect(result.bidAnalysis.outliers).toContain(50.0);
     });
 });
+
+// ── #1639 – DEX reserve precision edge cases ─────────────────────────────────
+
+describe('DEX reserve precision edge cases (#1639)', () => {
+    /** Build a level whose rational price is expressed with 7-decimal stroop precision. */
+    function preciseLevel(price: string, amount: string, n: number, d: number): OrderBookLevel {
+        return { price, amount, price_r: { n, d } };
+    }
+
+    it('computes a deterministic VWAP for high-precision reserve levels', () => {
+        // 1.0000001 and 1.0000002 expressed as stroop rationals (7 decimals).
+        const bids = [
+            preciseLevel('1.0000001', '10000000', 10000001, 10000000),
+            preciseLevel('1.0000002', '10000000', 10000002, 10000000),
+        ];
+        const snapshot = book(bids, []);
+
+        const first = computeEnrichedDexPrice(snapshot);
+        const second = computeEnrichedDexPrice(snapshot);
+
+        // Deterministic: identical inputs produce identical output.
+        expect(first.bidAnalysis.vwap).toBe(second.bidAnalysis.vwap);
+        expect(first.bidAnalysis.vwap).toBeDefined();
+        // VWAP must sit strictly between the two quoted prices.
+        expect(first.bidAnalysis.vwap!).toBeGreaterThan(1.0000001);
+        expect(first.bidAnalysis.vwap!).toBeLessThan(1.0000002);
+        expect(first.bidAnalysis.hasOutlier).toBe(false);
+    });
+
+    it('preserves precision for tiny reserve amounts without collapsing to zero', () => {
+        const bids = [preciseLevel('0.0000001', '1', 1, 10000000)];
+        const result = computeEnrichedDexPrice(book(bids, []));
+
+        expect(result.bidAnalysis.vwap).toBeCloseTo(0.0000001, 10);
+        expect(result.bidAnalysis.vwap).not.toBe(0);
+    });
+
+    it('handles empty order books deterministically', () => {
+        const first = computeEnrichedDexPrice(book([], []));
+        const second = computeEnrichedDexPrice(book([], []));
+
+        expect(first.empty).toBe(true);
+        expect(second.empty).toBe(true);
+        expect(first.bidAnalysis.vwap).toBeUndefined();
+        expect(first.askAnalysis.vwap).toBeUndefined();
+        expect(first.bidAnalysis.hasOutlier).toBe(false);
+        expect(first.askAnalysis.hasOutlier).toBe(false);
+    });
+
+    it('ignores malformed reserve/price strings without throwing', () => {
+        const malformed: OrderBookLevel[] = [
+            { price: 'not-a-number', amount: '100', price_r: { n: NaN, d: 1 } },
+            { price: '1.0', amount: 'abc', price_r: { n: 1, d: 0 } },
+            { price: '', amount: '', price_r: { n: 0, d: 0 } },
+        ];
+
+        expect(() => detectOutliers(malformed)).not.toThrow();
+        expect(() => computeEnrichedDexPrice(book(malformed, malformed))).not.toThrow();
+
+        const result = computeEnrichedDexPrice(book(malformed, malformed));
+        // No NaN/Infinity should leak into the analysis output.
+        if (result.bidAnalysis.vwap !== undefined) {
+            expect(Number.isFinite(result.bidAnalysis.vwap)).toBe(true);
+        }
+        if (result.askAnalysis.vwap !== undefined) {
+            expect(Number.isFinite(result.askAnalysis.vwap)).toBe(true);
+        }
+    });
+
+    it('does not expose provider payloads or credentials in the enriched result', () => {
+        const snapshot = book(
+            [preciseLevel('1.0000001', '10000000', 10000001, 10000000)],
+            [preciseLevel('1.0000002', '10000000', 10000002, 10000000)],
+        );
+        const result = computeEnrichedDexPrice(snapshot);
+        const serialized = JSON.stringify(result);
+
+        expect(serialized).not.toMatch(/authorization|bearer|api[_-]?key|secret|token/i);
+        expect(serialized).not.toContain('price_r');
+    });
+
+    it('surfaces denied access through onError without leaking the error payload', async () => {
+        const { emitter, emit } = makeEmitterForPrecision();
+        const denied = new Error('403 Forbidden: access denied');
+        const fetcher: OrderBookFetcher = { fetch: vi.fn().mockRejectedValue(denied) };
+        const onUpdate = vi.fn();
+        const onError = vi.fn();
+
+        const unsubscribe = subscribeLedgerPriceFeed(emitter, fetcher, onUpdate, onError);
+        emit(4000);
+        await new Promise(r => setTimeout(r, 10));
+
+        expect(onUpdate).not.toHaveBeenCalled();
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onError.mock.calls[0][0]).toBe(denied);
+        unsubscribe();
+    });
+
+    it('recovers on retry after a timeout failure', async () => {
+        const { emitter, emit } = makeEmitterForPrecision();
+        const snapshot = book(
+            [preciseLevel('1.0000001', '10000000', 10000001, 10000000)],
+            [preciseLevel('1.0000002', '10000000', 10000002, 10000000)],
+        );
+        const timeout = new Error('request timed out');
+        const fetchMock = vi.fn()
+            .mockRejectedValueOnce(timeout)
+            .mockResolvedValueOnce(snapshot);
+        const fetcher: OrderBookFetcher = { fetch: fetchMock };
+        const onUpdate = vi.fn();
+        const onError = vi.fn();
+
+        const unsubscribe = subscribeLedgerPriceFeed(emitter, fetcher, onUpdate, onError);
+
+        emit(5000);
+        await new Promise(r => setTimeout(r, 10));
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onUpdate).not.toHaveBeenCalled();
+
+        emit(5001);
+        await new Promise(r => setTimeout(r, 10));
+        expect(onUpdate).toHaveBeenCalledOnce();
+        expect(onUpdate.mock.calls[0][0].bidAnalysis.vwap).toBeDefined();
+
+        unsubscribe();
+    });
+
+    function makeEmitterForPrecision() {
+        const handlers = new Set<(l: { sequence: number }) => void>();
+        const emitter: LedgerEventEmitter = {
+            on: (_event, handler) => { handlers.add(handler as (l: { sequence: number }) => void); },
+            off: (_event, handler) => { handlers.delete(handler as (l: { sequence: number }) => void); },
+        };
+        const emit = (seq: number) => handlers.forEach(h => h({ sequence: seq }));
+        return { emitter, emit, handlers };
+    }
+});

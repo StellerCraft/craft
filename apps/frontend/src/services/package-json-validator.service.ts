@@ -49,6 +49,39 @@ const NPM_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 const SEMVER_CORE_RE = /^\d+\.\d+\.\d+$/;
 const SEMVER_RANGE_RE = /^(\^|~|>=|>|<=|<)?\d+\.\d+\.\d+$/;
 
+// ── Sanitisation helpers ──────────────────────────────────────────────────────
+
+const MAX_ECHO_LENGTH = 64;
+
+/**
+ * Render an untrusted value for inclusion in an error message. Strings are
+ * truncated and control characters stripped so malformed manifests cannot
+ * inject newlines or oversized payloads into logs/responses.
+ */
+function sanitizeForMessage(value: unknown): string {
+    let text: string;
+    if (typeof value === 'string') {
+        text = value;
+    } else if (value === undefined) {
+        text = 'undefined';
+    } else {
+        try {
+            text = JSON.stringify(value) ?? String(value);
+        } catch {
+            text = '[unserialisable]';
+        }
+    }
+    // eslint-disable-next-line no-control-regex
+    const cleaned = text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    return cleaned.length > MAX_ECHO_LENGTH
+        ? `${cleaned.slice(0, MAX_ECHO_LENGTH)}…`
+        : cleaned;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 // ── Required field / script lists ─────────────────────────────────────────────
 
 const REQUIRED_FIELDS = ['name', 'version', 'scripts', 'dependencies'] as const;
@@ -84,20 +117,46 @@ export class PackageJsonValidator {
      * Returns a parse error if the content is not valid JSON.
      */
     validateFile(file: GeneratedFile): ValidationResult {
-        let manifest: PackageManifest;
-        try {
-            manifest = JSON.parse(file.content) as PackageManifest;
-        } catch (e: unknown) {
-            const message = e instanceof Error ? e.message : String(e);
-            return { valid: false, errors: [{ field: 'content', message }] };
+        if (!file || typeof file.content !== 'string' || file.content.trim().length === 0) {
+            return {
+                valid: false,
+                errors: [{ field: 'content', message: 'Package manifest content is empty' }],
+            };
         }
-        return this.validate(manifest);
+
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(file.content);
+        } catch {
+            // Do not echo the raw parser message: it can contain fragments of
+            // untrusted manifest content.
+            return {
+                valid: false,
+                errors: [{ field: 'content', message: 'Package manifest is not valid JSON' }],
+            };
+        }
+
+        if (!isPlainObject(parsed)) {
+            return {
+                valid: false,
+                errors: [{ field: 'content', message: 'Package manifest must be a JSON object' }],
+            };
+        }
+
+        return this.validate(parsed as PackageManifest);
     }
 
     /**
      * Validate a pre-parsed PackageManifest. All checks run in a single pass.
      */
     validate(manifest: PackageManifest): ValidationResult {
+        if (!isPlainObject(manifest)) {
+            return {
+                valid: false,
+                errors: [{ field: 'manifest', message: 'Package manifest must be an object' }],
+            };
+        }
+
         const errors: ValidationError[] = [];
 
         this._checkRequiredFields(manifest, errors);
@@ -140,7 +199,7 @@ export class PackageJsonValidator {
         if (!NPM_NAME_RE.test(manifest.name)) {
             errors.push({
                 field: 'name',
-                message: `Package name "${manifest.name}" does not conform to npm naming rules`,
+                message: `Package name "${sanitizeForMessage(manifest.name)}" does not conform to npm naming rules`,
             });
         }
     }
@@ -155,7 +214,7 @@ export class PackageJsonValidator {
         if (!SEMVER_CORE_RE.test(manifest.version)) {
             errors.push({
                 field: 'version',
-                message: `Version "${manifest.version}" is not a valid semver string (expected MAJOR.MINOR.PATCH)`,
+                message: `Version "${sanitizeForMessage(manifest.version)}" is not a valid semver string (expected MAJOR.MINOR.PATCH)`,
             });
         }
     }
@@ -187,18 +246,25 @@ export class PackageJsonValidator {
     }
 
     private _checkDependencyVersions(manifest: PackageManifest, errors: ValidationError[]): void {
-        const depGroups: Array<[string, Record<string, string> | undefined]> = [
+        const depGroups: Array<[string, unknown]> = [
             ['dependencies', manifest.dependencies],
             ['devDependencies', manifest.devDependencies],
         ];
 
         for (const [groupName, deps] of depGroups) {
-            if (!deps || typeof deps !== 'object') continue;
+            if (deps === undefined || deps === null) continue;
+            if (!isPlainObject(deps)) {
+                errors.push({
+                    field: groupName,
+                    message: `${groupName} must be an object mapping package names to version ranges`,
+                });
+                continue;
+            }
             for (const [pkgName, version] of Object.entries(deps)) {
                 if (typeof version !== 'string' || !SEMVER_RANGE_RE.test(version)) {
                     errors.push({
                         field: `${groupName}/${pkgName}`,
-                        message: `Version "${version}" for "${pkgName}" is not a valid semver range`,
+                        message: `Version "${sanitizeForMessage(version)}" for "${sanitizeForMessage(pkgName)}" is not a valid semver range`,
                     });
                 }
             }
@@ -206,12 +272,12 @@ export class PackageJsonValidator {
     }
 
     private _checkNoDuplicateDeps(manifest: PackageManifest, errors: ValidationError[]): void {
-        if (!manifest.dependencies || !manifest.devDependencies) return;
+        if (!isPlainObject(manifest.dependencies) || !isPlainObject(manifest.devDependencies)) return;
         for (const pkgName of Object.keys(manifest.dependencies)) {
-            if (pkgName in manifest.devDependencies) {
+            if (Object.prototype.hasOwnProperty.call(manifest.devDependencies, pkgName)) {
                 errors.push({
                     field: `dependencies/${pkgName}`,
-                    message: `"${pkgName}" is declared in both dependencies and devDependencies`,
+                    message: `"${sanitizeForMessage(pkgName)}" is declared in both dependencies and devDependencies`,
                 });
             }
         }

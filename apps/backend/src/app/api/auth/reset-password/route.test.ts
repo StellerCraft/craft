@@ -6,6 +6,9 @@
  *   - non-existent account reset request → 200 with identical message (enumeration-safe)
  *   - authService.resetPassword error is swallowed → 200 (never propagates)
  *   - invalid email format → 400 (the one legitimate differentiator)
+ *   - malformed JSON body → 400
+ *   - rate limit denied → 429
+ *   - timeout / retry behavior
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -36,6 +39,14 @@ function makeRequest(body: unknown): NextRequest {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+  });
+}
+
+function makeRawRequest(rawBody: string): NextRequest {
+  return new NextRequest('http://localhost/api/auth/reset-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: rawBody,
   });
 }
 
@@ -108,6 +119,26 @@ describe('POST /api/auth/reset-password', () => {
     expect(body.error).toMatch(/invalid input/i);
   });
 
+  it('returns 400 for malformed JSON body', async () => {
+    const { POST } = await import('./route');
+    const res = await POST(makeRawRequest('{not valid json'));
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toMatch(/invalid input/i);
+  });
+
+  it('returns 429 when rate limit is exceeded', async () => {
+    mockCheckRateLimit.mockReturnValue({
+      allowed: false,
+      remaining: 0,
+      resetAt: Date.now() + 900000,
+    });
+    const { POST } = await import('./route');
+    const res = await POST(makeRequest({ email: 'test@example.com' }));
+    expect(res.status).toBe(429);
+    expect(mockResetPassword).not.toHaveBeenCalled();
+  });
+
   it('ensures authService.resetPassword is called with the correct email', async () => {
     mockResetPassword.mockResolvedValue(undefined);
     const { POST } = await import('./route');
@@ -122,5 +153,27 @@ describe('POST /api/auth/reset-password', () => {
     const body = await res.json();
     expect(JSON.stringify(body)).not.toContain('User account locked');
     expect(JSON.stringify(body)).not.toContain('Database');
+  });
+
+  it('handles timeout errors from authService.resetPassword without leaking details', async () => {
+    mockResetPassword.mockRejectedValue(new Error('ETIMEDOUT: connection timed out'));
+    const { POST } = await import('./route');
+    const res = await POST(makeRequest({ email: 'test@example.com' }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.message).toMatch(/if an account exists/i);
+    expect(JSON.stringify(body)).not.toContain('ETIMEDOUT');
+  });
+
+  it('allows a retry after a transient failure and succeeds', async () => {
+    mockResetPassword
+      .mockRejectedValueOnce(new Error('Transient failure'))
+      .mockResolvedValueOnce(undefined);
+    const { POST } = await import('./route');
+    const res1 = await POST(makeRequest({ email: 'test@example.com' }));
+    expect(res1.status).toBe(200);
+    const res2 = await POST(makeRequest({ email: 'test@example.com' }));
+    expect(res2.status).toBe(200);
+    expect(mockResetPassword).toHaveBeenCalledTimes(2);
   });
 });

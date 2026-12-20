@@ -15,13 +15,16 @@ import { createClient } from '@/lib/supabase/server';
 export const GET = withRole('admin', async (req: NextRequest) => {
     const { searchParams } = req.nextUrl;
     const metricType = searchParams.get('metricType') ?? undefined;
-    const startDateRaw = searchParams.get('startDate');
-    const endDateRaw = searchParams.get('endDate');
+    const startDateRaw = searchParams.get('startDate') ?? undefined;
+    const endDateRaw = searchParams.get('endDate') ?? undefined;
 
-    const parseDate = (value: string | null): Date | null | 'invalid' => {
-        if (value === null || value.trim() === '') return null;
-        const parsed = new Date(value);
-        return Number.isNaN(parsed.getTime()) ? 'invalid' : parsed;
+    const parseDate = (value: string | undefined): Date | null | 'invalid' => {
+        if (value === undefined) return null;
+        const trimmed = value.trim();
+        if (!trimmed) return 'invalid';
+        const parsed = new Date(trimmed);
+        if (Number.isNaN(parsed.getTime())) return 'invalid';
+        return parsed;
     };
 
     const startDate = parseDate(startDateRaw);
@@ -29,7 +32,7 @@ export const GET = withRole('admin', async (req: NextRequest) => {
 
     if (startDate === 'invalid' || endDate === 'invalid') {
         return NextResponse.json(
-            { error: 'Invalid date parameter. Expected ISO 8601 format.' },
+            { error: 'Invalid date parameter. Expected ISO 8601 date.' },
             { status: 400 }
         );
     }

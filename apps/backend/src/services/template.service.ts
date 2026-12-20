@@ -48,6 +48,62 @@ export function escapePostgrestSearchTerm(term: string): string {
     return term.replace(/[,().%_*]/g, '');
 }
 
+// ── Canonical URL normalization ───────────────────────────────────────────────
+
+/**
+ * Normalize a template URL (base repository or preview image) into a canonical
+ * form.
+ *
+ * Rules:
+ *   - Trims surrounding whitespace.
+ *   - Empty / non-string input returns `fallback` (never throws).
+ *   - Only `http:` and `https:` schemes are accepted. Unsafe schemes such as
+ *     `javascript:`, `data:`, `vbscript:` and `file:` are rejected and return
+ *     `fallback`.
+ *   - Malformed URLs (unparseable, missing host) return `fallback`.
+ *   - Trailing slashes on the path are removed (root path collapses to origin),
+ *     query strings and fragments are preserved.
+ *
+ * The helper never throws and never echoes the raw input in errors, so callers
+ * can safely use it while mapping untrusted database rows.
+ */
+export function normalizeCanonicalUrl(
+    raw: unknown,
+    fallback = '',
+): string {
+    if (typeof raw !== 'string') {
+        return fallback;
+    }
+
+    const trimmed = raw.trim();
+    if (!trimmed) {
+        return fallback;
+    }
+
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return fallback;
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return fallback;
+    }
+
+    if (!parsed.hostname) {
+        return fallback;
+    }
+
+    // Normalize trailing slashes on the pathname (e.g. `/foo/` → `/foo`,
+    // `/` → ''). Preserve query and hash.
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+    parsed.pathname = normalizedPath;
+
+    return parsed.toString();
+}
+=======
+
 // ── Service ───────────────────────────────────────────────────────────────────
 
 export class TemplateService {
@@ -211,8 +267,8 @@ export class TemplateService {
             description: data.description || '',
             category: data.category as TemplateCategory,
             blockchainType: 'stellar',
-            baseRepositoryUrl: data.base_repository_url,
-            previewImageUrl: data.preview_image_url || '',
+            baseRepositoryUrl: normalizeCanonicalUrl(data.base_repository_url),
+            previewImageUrl: normalizeCanonicalUrl(data.preview_image_url),
             tags: Array.isArray(data.tags) ? data.tags : [],
             features: this.extractFeatures(schema),
             customizationSchema: schema,

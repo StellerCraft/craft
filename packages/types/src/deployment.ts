@@ -29,11 +29,16 @@ export interface Deployment {
     deployedAt?: Date;
 }
 
+/**
+ * Progress-oriented view of a persisted DeploymentStatusType.
+ * Stage names must mirror DeploymentStatusType (no extra persisted states).
+ */
 export type DeploymentStatus =
+    | { stage: 'pending'; progress: number }
     | { stage: 'generating'; progress: number }
     | { stage: 'creating_repo'; progress: number }
     | { stage: 'pushing_code'; progress: number }
-    | { stage: 'deploying_vercel'; progress: number }
+    | { stage: 'deploying'; progress: number }
     | { stage: 'completed'; url: string }
     | { stage: 'failed'; error: string };
 

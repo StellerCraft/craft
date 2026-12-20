@@ -222,6 +222,27 @@ export class HorizonClient {
   /**
    * Performs an HTTP GET with adaptive retry and circuit breaker protection.
    *
-   * Thin wra
+   * Thin wrapper around {@link HorizonClient.request} for GET requests.
+   *
+   * @param path - URL path relative to baseUrl (e.g. '/ledgers')
+   */
+  async get<T>(path: string): Promise<HorizonResponse<T>> {
+    return this.request<T>(path, { method: 'GET' });
+  }
+}
 
-/* … truncated 224 chars — edit only what you need near the top … */
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+/** Copies response headers into a plain lowercase-keyed record. */
+function extractHeaders(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    out[key.toLowerCase()] = value;
+  });
+  return out;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+

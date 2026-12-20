@@ -20,8 +20,10 @@ const DEFAULT_BUDGET_MS = 60000;
 
 function resolveBudgetMs(): number {
     const raw = process.env.HEALTH_CHECK_BUDGET_MS;
-    if (!raw) return DEFAULT_BUDGET_MS;
-    const parsed = Number.parseInt(raw, 10);
+    if (raw === undefined || raw === '') {
+        return DEFAULT_BUDGET_MS;
+    }
+    const parsed = Number(raw);
     if (!Number.isFinite(parsed) || parsed <= 0) {
         logger.warn('Invalid HEALTH_CHECK_BUDGET_MS; falling back to default', {
             job: JOB_NAME,
@@ -29,7 +31,7 @@ function resolveBudgetMs(): number {
         });
         return DEFAULT_BUDGET_MS;
     }
-    return parsed;
+    return Math.floor(parsed);
 }
 
 async function handleHealthCheck(req: NextRequest) {
@@ -48,6 +50,8 @@ async function handleHealthCheck(req: NextRequest) {
             isHealthy: boolean;
             responseTime: number;
         }> = [];
+        let budgetExceeded = false;
+        let completed = false;
         let truncated = false;
 
         do {
@@ -62,6 +66,7 @@ async function handleHealthCheck(req: NextRequest) {
             await healthMonitorService.saveCheckpoint(cursor);
 
             if (Date.now() - startedAt > HEALTH_CHECK_BUDGET_MS) {
+                budgetExceeded = true;
                 truncated = true;
                 logger.warn(
                     'Health-check budget exceeded; resuming from cursor on next invocation',
@@ -75,17 +80,25 @@ async function handleHealthCheck(req: NextRequest) {
             }
         } while (cursor);
 
+        completed = !budgetExceeded && !cursor;
+
         const unhealthyCount = allResults.filter((r) => !r.isHealthy).length;
 
         logger.info('Health check complete', {
             job: JOB_NAME,
             totalChecked: allResults.length,
             unhealthyCount,
+            completed,
             truncated,
         });
 
+        // A truncated sweep must not report a fully healthy state: surface the
+        // partial status so callers/monitors do not treat an incomplete run as
+        // a clean bill of health.
         return NextResponse.json({
             success: true,
+            completed,
+            partial: !completed,
             totalChecked: allResults.length,
             unhealthyCount,
             truncated,
@@ -98,7 +111,7 @@ async function handleHealthCheck(req: NextRequest) {
             error: error?.message || String(error),
         });
         return NextResponse.json(
-            { error: 'Health check failed' },
+            { error: error?.message || 'Health check failed' },
             { status: 500 }
         );
     }

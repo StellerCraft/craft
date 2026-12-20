@@ -146,17 +146,22 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
         try {
             body = await req.json();
         } catch {
-            return NextResponse.json(
+            log.warn('Malformed JSON body in webhook replay request');
+            const res = NextResponse.json(
                 { error: 'Invalid JSON body' },
                 { status: 400 }
             );
+            res.headers.set(CORRELATION_ID_HEADER, correlationId);
+            return res;
         }
 
-        if (!body || typeof body !== 'object') {
-            return NextResponse.json(
-                { error: 'Invalid request body' },
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            const res = NextResponse.json(
+                { error: 'Request body must be a JSON object' },
                 { status: 400 }
             );
+            res.headers.set(CORRELATION_ID_HEADER, correlationId);
+            return res;
         }
 
         const { deliveryId, replayAll, hookId } = body;
@@ -165,24 +170,48 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
 
         // Validate request
         if (!deliveryId && !replayAll) {
-            return NextResponse.json(
+            const res = NextResponse.json(
                 { error: 'Either deliveryId or replayAll must be specified' },
                 { status: 400 }
             );
+            res.headers.set(CORRELATION_ID_HEADER, correlationId);
+            return res;
         }
 
         if (deliveryId && replayAll) {
-            return NextResponse.json(
+            const res = NextResponse.json(
                 { error: 'Cannot specify both deliveryId and replayAll' },
                 { status: 400 }
             );
+            res.headers.set(CORRELATION_ID_HEADER, correlationId);
+            return res;
         }
 
         if (deliveryId !== undefined && (typeof deliveryId !== 'string' || deliveryId.trim() === '')) {
-            return NextResponse.json(
+            const res = NextResponse.json(
                 { error: 'deliveryId must be a non-empty string' },
                 { status: 400 }
             );
+            res.headers.set(CORRELATION_ID_HEADER, correlationId);
+            return res;
+        }
+
+        if (replayAll !== undefined && typeof replayAll !== 'boolean') {
+            const res = NextResponse.json(
+                { error: 'replayAll must be a boolean' },
+                { status: 400 }
+            );
+            res.headers.set(CORRELATION_ID_HEADER, correlationId);
+            return res;
+        }
+
+        if (hookId !== undefined && (typeof hookId !== 'number' || !Number.isFinite(hookId))) {
+            const res = NextResponse.json(
+                { error: 'hookId must be a number' },
+                { status: 400 }
+            );
+            res.headers.set(CORRELATION_ID_HEADER, correlationId);
+            return res;
         }
 
         // Replay a specific delivery
@@ -190,10 +219,12 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
             const result = await replayOne(deliveryId, log);
 
             if (!result.success) {
-                return NextResponse.json(
+                const res = NextResponse.json(
                     { error: result.error || 'Failed to replay delivery' },
                     { status: 500 }
                 );
+                res.headers.set(CORRELATION_ID_HEADER, correlationId);
+                return res;
             }
 
             const res = NextResponse.json({
@@ -221,10 +252,12 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
                 log.error('Failed to fetch deliveries for replay', undefined, {
                     error: deliveriesResult.error,
                 });
-                return NextResponse.json(
+                const res = NextResponse.json(
                     { error: deliveriesResult.error || 'Failed to fetch deliveries' },
                     { status: 500 }
                 );
+                res.headers.set(CORRELATION_ID_HEADER, correlationId);
+                return res;
             }
 
             const allDeliveries = deliveriesResult.deliveries || [];
@@ -284,9 +317,16 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
             return res;
         }
 
-        return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
+        const res = NextResponse.json({ error: 'Invalid request' }, { status: 400 });
+        res.headers.set(CORRELATION_ID_HEADER, correlationId);
+        return res;
     } catch (error: any) {
         log.error('Unexpected error during webhook replay', error);
-        return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+        const res = NextResponse.json(
+            { error: 'Internal server error' },
+            { status: 500 }
+        );
+        res.headers.set(CORRELATION_ID_HEADER, correlationId);
+        return res;
     }
 });

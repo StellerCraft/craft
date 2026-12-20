@@ -204,6 +204,10 @@ export const POST = withRateLimit('auth:signin', AUTH_RATE_LIMIT)(
             );
         }
 
+        if (!result.user || !result.session) {
+            return NextResponse.json({ error: 'Authentication failed' }, { status: 500 });
+        }
+
         return NextResponse.json({
             user: result.user,
             session: result.session,

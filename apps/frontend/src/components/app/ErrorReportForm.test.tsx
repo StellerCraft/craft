@@ -63,6 +63,66 @@ describe('ErrorReportForm', () => {
         document.body.removeChild(trigger);
     });
 
+    describe('focus trap', () => {
+        it('wraps Tab from the last focusable element to the first', () => {
+            render(<ErrorReportForm errorContext={ERROR_CONTEXT} onClose={vi.fn()} />);
+            // Submit is disabled while empty, so Cancel is the last focusable element.
+            const cancel = screen.getByRole('button', { name: 'Cancel' });
+            const close = screen.getByRole('button', { name: 'Close' });
+
+            cancel.focus();
+            fireEvent.keyDown(document, { key: 'Tab' });
+            expect(document.activeElement).toBe(close);
+        });
+
+        it('wraps Shift+Tab from the first focusable element to the last', () => {
+            render(<ErrorReportForm errorContext={ERROR_CONTEXT} onClose={vi.fn()} />);
+            const cancel = screen.getByRole('button', { name: 'Cancel' });
+            const close = screen.getByRole('button', { name: 'Close' });
+
+            close.focus();
+            fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+            expect(document.activeElement).toBe(cancel);
+        });
+
+        it('pulls focus back into the dialog when it is outside', () => {
+            const outside = document.createElement('button');
+            document.body.appendChild(outside);
+            render(<ErrorReportForm errorContext={ERROR_CONTEXT} onClose={vi.fn()} />);
+
+            outside.focus();
+            fireEvent.keyDown(document, { key: 'Tab' });
+            expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close' }));
+
+            document.body.removeChild(outside);
+        });
+
+        it('leaves Tab alone between inner elements', () => {
+            render(<ErrorReportForm errorContext={ERROR_CONTEXT} onClose={vi.fn()} />);
+            const textarea = screen.getByLabelText('What were you doing?');
+
+            textarea.focus();
+            const notPrevented = fireEvent.keyDown(document, { key: 'Tab' });
+            expect(notPrevented).toBe(true);
+            expect(document.activeElement).toBe(textarea);
+        });
+    });
+
+    it('moves focus to the Done button after a successful submission', async () => {
+        const onSubmit = vi.fn().mockResolvedValue(undefined);
+        render(
+            <ErrorReportForm errorContext={ERROR_CONTEXT} onClose={vi.fn()} onSubmit={onSubmit} />
+        );
+
+        fireEvent.change(screen.getByLabelText('What were you doing?'), {
+            target: { value: 'I clicked deploy' },
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Submit report' }));
+
+        await waitFor(() => screen.getByText('Report submitted'));
+        expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Done' }));
+    });
+
     it('submit button is disabled when description is empty', () => {
         render(<ErrorReportForm errorContext={ERROR_CONTEXT} onClose={vi.fn()} />);
         const btn = screen.getByRole('button', { name: 'Submit report' }) as HTMLButtonElement;

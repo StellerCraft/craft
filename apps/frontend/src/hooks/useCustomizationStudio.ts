@@ -219,6 +219,7 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
   const [isSwitchingNetwork, setIsSwitchingNetwork] = useState(false);
 
   const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savedIndicatorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMounted = useRef(true);
   const templateIdRef = useRef(templateId);
@@ -233,20 +234,23 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
 
   templateIdRef.current = templateId;
 
-  const clearSavedIndicator = useCallback(() => {
-    if (savedIndicatorTimer.current) {
-      clearTimeout(savedIndicatorTimer.current);
-      savedIndicatorTimer.current = null;
+  // Cancels a pending "saved -> idle" reset so it cannot overwrite a newer status.
+  const cancelStatusReset = useCallback(() => {
+    if (statusResetTimer.current) {
+      clearTimeout(statusResetTimer.current);
+      statusResetTimer.current = null;
     }
   }, []);
 
-  const scheduleSavedIndicatorReset = useCallback(() => {
-    clearSavedIndicator();
-    savedIndicatorTimer.current = setTimeout(() => {
-      savedIndicatorTimer.current = null;
+  // Shows "saved" for 2 s, replacing any reset still pending from an earlier save.
+  const markSaved = useCallback(() => {
+    cancelStatusReset();
+    setSaveState('saved');
+    statusResetTimer.current = setTimeout(() => {
+      statusResetTimer.current = null;
       if (isMounted.current) setSaveState('idle');
     }, SAVED_INDICATOR_DELAY_MS);
-  }, [clearSavedIndicator]);
+  }, [cancelStatusReset]);
 
   // Load draft on mount / when templateId changes
   useEffect(() => {
@@ -333,21 +337,15 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
       cancelled = true;
       controller.abort();
       if (loadAbort.current === controller) loadAbort.current = null;
+      isMounted.current = false;
       if (autoSaveTimer.current) {
         clearTimeout(autoSaveTimer.current);
         autoSaveTimer.current = null;
       }
+      cancelStatusReset();
       clearSavedIndicator();
     };
-  }, [templateId, clearSavedIndicator]);
-
-  // Track mounted state across the hook lifetime
-  useEffect(() => {
-    isMounted.current = true;
-    return () => {
-      isMounted.current = false;
-    };
-  }, []);
+  }, [templateId, cancelStatusReset, clearSavedIndicator]);
 
   const isDirty = !deepEqual(config, savedSnapshot);
 
@@ -397,7 +395,7 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
         clearTimeout(timeoutId);
       }
     },
-    [clearSavedIndicator, scheduleSavedIndicatorReset],
+    [config, templateId, cancelStatusReset, markSaved, clearSavedIndicator, scheduleSavedIndicatorReset],
   );
 
   /**
@@ -439,6 +437,7 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
     (next: CustomizationConfig) => {
       configRef.current = next;
       setConfigState(next);
+      cancelStatusReset();
       setSaveState('idle');
       setSaveError(null);
       clearSavedIndicator();

@@ -6,6 +6,10 @@ import type {
     TemplateCategory,
 } from '@craft/types';
 
+const ALLOWED_REPOSITORY_PROTOCOLS = new Set(['https:', 'http:']);
+const ALLOWED_IMAGE_PROTOCOLS = new Set(['https:', 'http:']);
+const MAX_URL_LENGTH = 2048;
+
 const VALID_CATEGORIES: readonly TemplateCategory[] = [
     'defi',
     'nft',
@@ -257,7 +261,6 @@ export class TemplateService {
     private delay(ms: number): Promise<void> {
         return new Promise((resolve) => setTimeout(resolve, ms));
     }
-=======
 
     /**
      * Get a single template by ID
@@ -273,7 +276,7 @@ export class TemplateService {
             .single();
 
         if (error) {
-            throw new Error(`Failed to get template: ${error.message}`);
+            throw new Error('Failed to get template');
         }
 
         if (!data) {
@@ -316,10 +319,74 @@ export class TemplateService {
     }
 
     /**
+     * Normalize and validate a canonical URL.
+     * Rejects empty, malformed, oversized, and unsafe-scheme values.
+     */
+    normalizeCanonicalUrl(
+        value: unknown,
+        options: { allowedProtocols: Set<string>; required: boolean }
+    ): string {
+        if (value === null || value === undefined) {
+            if (options.required) {
+                throw new Error('Invalid canonical URL');
+            }
+            return '';
+        }
+
+        if (typeof value !== 'string') {
+            throw new Error('Invalid canonical URL');
+        }
+
+        const trimmed = value.trim();
+        if (!trimmed) {
+            if (options.required) {
+                throw new Error('Invalid canonical URL');
+            }
+            return '';
+        }
+
+        if (trimmed.length > MAX_URL_LENGTH) {
+            throw new Error('Invalid canonical URL');
+        }
+
+        let parsed: URL;
+        try {
+            parsed = new URL(trimmed);
+        } catch {
+            throw new Error('Invalid canonical URL');
+        }
+
+        if (!options.allowedProtocols.has(parsed.protocol)) {
+            throw new Error('Invalid canonical URL');
+        }
+
+        if (!parsed.hostname) {
+            throw new Error('Invalid canonical URL');
+        }
+
+        // Drop credentials and fragments; keep a deterministic canonical form.
+        parsed.username = '';
+        parsed.password = '';
+        parsed.hash = '';
+
+        return parsed.toString();
+    }
+
+    /**
      * Map database row to Template type
      */
     private mapDatabaseToTemplate(data: any): Template {
         const schema = data.customization_schema;
+
+        const baseRepositoryUrl = this.normalizeCanonicalUrl(
+            data.base_repository_url,
+            { allowedProtocols: ALLOWED_REPOSITORY_PROTOCOLS, required: true }
+        );
+
+        const previewImageUrl = this.normalizeCanonicalUrl(
+            data.preview_image_url,
+            { allowedProtocols: ALLOWED_IMAGE_PROTOCOLS, required: false }
+        );
 
         return {
             id: data.id,
@@ -327,8 +394,8 @@ export class TemplateService {
             description: data.description || '',
             category: data.category as TemplateCategory,
             blockchainType: 'stellar',
-            baseRepositoryUrl: data.base_repository_url,
-            previewImageUrl: data.preview_image_url || '',
+            baseRepositoryUrl,
+            previewImageUrl,
             features: this.extractFeatures(schema),
             customizationSchema: schema,
             isActive: data.is_active,

@@ -16,7 +16,7 @@ describe('GET /api/admin/webhooks/dlq', () => {
   const samples = [
     { source: 'STRIPE', status: 'FAILED', payload: { event: 'invoice.failed' } },
     { source: 'STRIPE', status: 'PENDING', payload: { event: 'invoice.created' } },
-    { source: 'GITH', status: 'FAILED', payload: { event: 'push' } },
+    { source: 'GITH\u0005', status: 'FAILED', payload: { event: 'push' } },
     { source: 'GITHUB', status: 'PENDING', payload: { event: 'pull_request' } },
     { source: 'STRIPE', status: 'FAILED', payload: { event: 'charge.refunded' } },
   ];
@@ -49,7 +49,7 @@ describe('GET /api/admin/webhooks/dlq', () => {
 
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body.items.length).toBeAter(0);
+    expect(body.items.length).toBeGreaterThan(0);
     for (const item of body.items) {
       expect(item.source).toBe('STRIPE');
     }
@@ -62,7 +62,7 @@ describe('GET /api/admin/webhooks/dlq', () => {
 
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body.items.length).toBeAter(0);
+    expect(body.items.length).toBeGreaterThan(0);
     for (const item of body.items) {
       expect(item.status).toBe('FAILED');
     }
@@ -95,5 +95,59 @@ describe('GET /api/admin/webhooks/dlq', () => {
     const res = await GET(req);
 
     expect(res.status).toBe(403);
+  });
+
+  it('returns an empty list when tenant filter matches no entries', async () => {
+    vi.mocked(getServerSession).mockResolvedValue({ user: { role: 'ADMIN' } });
+    const req = new NextRequest(`${baseUrl}?tenantId=tenant-does-not-exist`);
+    const res = await GET(req);
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.items).toEqual([]);
+    expect(body.pagination.total).toBe(0);
+  });
+
+  it('rejects malformed tenant filter input with 400', async () => {
+    vi.mocked(getServerSession).mockResolvedValue({ user: { role: 'ADMIN' } });
+    const req = new NextRequest(`${baseUrl}?tenantId=${encodeURIComponent('bad\u0000tenant')}`);
+    const res = await GET(req);
+
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toBeDefined();
+    expect(JSON.stringify(body)).not.toContain('bad\u0000tenant');
+  });
+
+  it('denies tenant filter access for non-admin sessions', async () => {
+    vi.mocked(getServerSession).mockResolvedValue({ user: { role: 'USER' } });
+    const req = new NextRequest(`${baseUrl}?tenantId=tenant-1`);
+    const res = await GET(req);
+
+    expect(res.status).toBe(403);
+  });
+
+  it('returns 504 when tenant filter lookup times out', async () => {
+    vi.mocked(getServerSession).mockResolvedValue({ user: { role: 'ADMIN' } });
+    const timeoutError = Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+    const spy = vi.spyOn(prisma.dlqEntry, 'findMany').mockRejectedValueOnce(timeoutError);
+
+    const req = new NextRequest(`${baseUrl}?tenantId=tenant-1`);
+    const res = await GET(req);
+
+    expect(res.status).toBe(504);
+    spy.mockRestore();
+  });
+
+  it('retries transient tenant filter failures and succeeds', async () => {
+    vi.mocked(getServerSession).mockResolvedValue({ user: { role: 'ADMIN' } });
+    const transientError = Object.assign(new Error('transient'), { code: 'P2034' });
+    const spy = vi.spyOn(prisma.dlqEntry, 'findMany').mockRejectedValueOnce(transientError);
+
+    const req = new NextRequest(`${baseUrl}?tenantId=tenant-1`);
+    const res = await GET(req);
+
+    expect(res.status).toBe(200);
+    spy.mockRestore();
   });
 });

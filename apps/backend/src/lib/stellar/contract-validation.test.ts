@@ -70,13 +70,13 @@ describe('validateContractAddress', () => {
         it('rejects null address', () => {
             const result = validateContractAddress(null as any);
             expect(result.valid).toBe(false);
-            expect(result.code).toBe('CONTRACT_ADDRESS_NOT_STRING');
+            expect(result.code).toBe('CONTRACT_ADDRESS_EMPTY');
         });
 
         it('rejects undefined address', () => {
             const result = validateContractAddress(undefined as any);
             expect(result.valid).toBe(false);
-            expect(result.code).toBe('CONTRACT_ADDRESS_NOT_STRING');
+            expect(result.code).toBe('CONTRACT_ADDRESS_EMPTY');
         });
 
         it('rejects number input', () => {

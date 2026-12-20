@@ -24,6 +24,7 @@ import {
   templateCloningService,
   type CloneRequest,
 } from './template-cloning.service';
+import { SyntaxValidator } from './syntax-validator.service';
 import type { TemplateCategory } from '@craft/types';
 
 // ── Re-exports from @craft/types ──────────────────────────────────────────────
@@ -66,6 +67,36 @@ const CATEGORY_TO_FAMILY: Record<TemplateCategory, TemplateFamilyId> = {
   'asset-issuance': 'asset-issuance',
 };
 
+const TSX_EXTENSIONS = ['.tsx', '.ts'];
+const MAX_SANITIZED_MESSAGE_LENGTH = 240;
+
+/**
+ * Strips credentials, tokens, and internal provider payloads from error
+ * messages before they are surfaced to callers or logs.
+ */
+export function sanitizeErrorMessage(message: string): string {
+  const stripped = message
+    // Bearer / Authorization headers
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    // key=value style secrets
+    .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
+    // Long opaque token-like strings
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[REDACTED]')
+    // Collapse whitespace / newlines
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (stripped.length > MAX_SANITIZED_MESSAGE_LENGTH) {
+    return `${stripped.slice(0, MAX_SANITIZED_MESSAGE_LENGTH - 3)}...`;
+  }
+  return stripped;
+}
+
+function isTsxOrTsFile(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return TSX_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
 /**
  * Maps a TemplateCategory to its corresponding TemplateFamilyId.
  * Pure function — deterministic and exhaustive over all four categories.
@@ -84,7 +115,8 @@ export class TemplateGeneratorService {
   constructor(
     private readonly _templateService: Pick<TemplateService, 'getTemplate'> = templateService,
     private readonly _codeGeneratorService: Pick<CodeGeneratorService, 'generate'> = codeGeneratorService,
-    private readonly _cloningService: Pick<TemplateCloningService, 'clone'> = templateCloningService
+    private readonly _cloningService: Pick<TemplateCloningService, 'clone'> = templateCloningService,
+    private readonly _syntaxValidator: Pick<SyntaxValidator, 'validate'> = new SyntaxValidator()
   ) {}
 
   /**
@@ -136,7 +168,7 @@ export class TemplateGeneratorService {
       try {
         template = await this._templateService.getTemplate(templateId);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
         return {
           success: false,
           generatedFiles: [],
@@ -169,7 +201,7 @@ export class TemplateGeneratorService {
       try {
         templateFamily = mapCategoryToFamily(template.category);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
         return {
           success: false,
           generatedFiles: [],
@@ -191,16 +223,37 @@ export class TemplateGeneratorService {
         runId,
       };
 
-      const cloneResult = await this._cloningService.clone(cloneRequest);
-      if (!cloneResult.success) {
+      let cloneResult: Awaited<ReturnType<Pick<TemplateCloningService, 'clone'>['clone']>>;
+      try {
+        cloneResult = await this._cloningService.clone(cloneRequest);
+      } catch (err: unknown) {
+        const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
         return {
           success: false,
           generatedFiles: [],
-          errors: cloneResult.errors.map((e) => ({
-            file: e.path,
-            message: e.message,
-            severity: 'error' as const,
-          })),
+          errors: [{ file: 'outputPath', message: `Template clone failed: ${msg}`, severity: 'error' }],
+        };
+      }
+
+      if (!cloneResult.success) {
+        const cloneErrors = Array.isArray(cloneResult.errors) ? cloneResult.errors : [];
+        return {
+          success: false,
+          generatedFiles: [],
+          errors:
+            cloneErrors.length > 0
+              ? cloneErrors.map((e) => ({
+                  file: e.path,
+                  message: sanitizeErrorMessage(e.message),
+                  severity: 'error' as const,
+                }))
+              : [
+                  {
+                    file: 'outputPath',
+                    message: 'Template clone failed',
+                    severity: 'error' as const,
+                  },
+                ],
         };
       }
 
@@ -217,8 +270,63 @@ export class TemplateGeneratorService {
       if (!innerResult.success) {
         return {
           success: false,
-          generatedFiles: innerResult.generatedFiles,
-          errors: innerResult.errors,
+          generatedFiles: innerResult.generatedFiles ?? [],
+          errors: (innerResult.errors ?? []).map((e) => ({
+            file: e.file,
+            message: sanitizeErrorMessage(e.message),
+            severity: e.severity,
+          })),
+        };
+      }
+
+      // ── Step 6b: Guard against empty / malformed generation output ───────────
+      const generatedFiles = Array.isArray(innerResult.generatedFiles)
+        ? innerResult.generatedFiles
+        : [];
+
+      if (generatedFiles.length === 0) {
+        return {
+          success: false,
+          generatedFiles: [],
+          errors: [
+            {
+              file: 'generatedFiles',
+              message: 'Code generation produced no files',
+              severity: 'error',
+            },
+          ],
+        };
+      }
+
+      const malformedErrors: import('@craft/types').GenerationError[] = [];
+      for (const file of generatedFiles) {
+        if (typeof file?.path !== 'string' || !isTsxOrTsFile(file.path)) continue;
+        if (typeof file.content !== 'string' || file.content.trim().length === 0) {
+          malformedErrors.push({
+            file: file.path,
+            message: 'Generated file is empty',
+            severity: 'error',
+          });
+          continue;
+        }
+        const validationResult = this._syntaxValidator.validate(file.path, file.content);
+        if (!validationResult.valid) {
+          const firstError = validationResult.errors?.[0];
+          malformedErrors.push({
+            file: file.path,
+            message: sanitizeErrorMessage(
+              firstError?.message ?? 'Generated file contains invalid syntax'
+            ),
+            severity: 'error',
+          });
+        }
+      }
+
+      if (malformedErrors.length > 0) {
+        return {
+          success: false,
+          generatedFiles,
+          errors: malformedErrors,
         };
       }
 
@@ -227,19 +335,19 @@ export class TemplateGeneratorService {
         templateId,
         templateFamily,
         generatedAt: new Date().toISOString(),
-        fileCount: innerResult.generatedFiles.length,
+        fileCount: generatedFiles.length,
         outputPath: workspacePath,
       };
 
       return {
         success: true,
-        generatedFiles: innerResult.generatedFiles,
+        generatedFiles,
         errors: [],
         artifactMetadata,
       };
     } catch (err: unknown) {
       // Top-level safety net — never throws to caller
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
       return {
         success: false,
         generatedFiles: [],

@@ -51,14 +51,18 @@ export class PackageJsonValidator {
      * Returns a parse error if the content is not valid JSON.
      */
     validateFile(file: GeneratedFile): ValidationResult {
-        let manifest: PackageManifest;
+        let manifest: unknown;
         try {
-            manifest = JSON.parse(file.content) as PackageManifest;
-        } catch (e: unknown) {
-            const message = e instanceof Error ? e.message : String(e);
-            return { valid: false, errors: [{ field: 'content', message }] };
+            manifest = JSON.parse(file.content);
+        } catch {
+            // Do not echo raw parser output — it can include fragments of the
+            // manifest content. Return a stable, sanitized message instead.
+            return {
+                valid: false,
+                errors: [{ field: 'content', message: 'Content is not valid JSON' }],
+            };
         }
-        return this.validate(manifest);
+        return this.validate(manifest as PackageManifest);
     }
 
     /**
@@ -66,6 +70,14 @@ export class PackageJsonValidator {
      */
     validate(manifest: PackageManifest): ValidationResult {
         const errors: ValidationError[] = [];
+
+        if (!isPlainObject(manifest)) {
+            errors.push({
+                field: 'manifest',
+                message: 'Manifest must be a non-null JSON object',
+            });
+            return { valid: false, errors };
+        }
 
         this._checkRequiredFields(manifest, errors);
         this._checkNameFormat(manifest, errors);
@@ -154,15 +166,29 @@ export class PackageJsonValidator {
     }
 
     private _checkDependencyVersions(manifest: PackageManifest, errors: ValidationError[]): void {
-        const depGroups: Array<[string, Record<string, string> | undefined]> = [
+        const depGroups: Array<[string, unknown]> = [
             ['dependencies', manifest.dependencies],
             ['devDependencies', manifest.devDependencies],
         ];
 
         for (const [groupName, deps] of depGroups) {
-            if (!deps || typeof deps !== 'object') continue;
+            if (deps === undefined || deps === null) continue;
+            if (!isPlainObject(deps)) {
+                errors.push({
+                    field: groupName,
+                    message: `${groupName} must be an object mapping package names to version ranges`,
+                });
+                continue;
+            }
             for (const [pkgName, version] of Object.entries(deps)) {
-                if (typeof version !== 'string' || !SEMVER_RANGE_RE.test(version)) {
+                if (typeof version !== 'string' || version.trim().length === 0) {
+                    errors.push({
+                        field: `${groupName}/${pkgName}`,
+                        message: `Version for "${pkgName}" must be a non-empty semver range string`,
+                    });
+                    continue;
+                }
+                if (!SEMVER_RANGE_RE.test(version)) {
                     errors.push({
                         field: `${groupName}/${pkgName}`,
                         message: `Version "${version}" for "${pkgName}" is not a valid semver range`,
@@ -173,9 +199,11 @@ export class PackageJsonValidator {
     }
 
     private _checkNoDuplicateDeps(manifest: PackageManifest, errors: ValidationError[]): void {
-        if (!manifest.dependencies || !manifest.devDependencies) return;
-        for (const pkgName of Object.keys(manifest.dependencies)) {
-            if (pkgName in manifest.devDependencies) {
+        const deps = manifest.dependencies;
+        const devDeps = manifest.devDependencies;
+        if (!isPlainObject(deps) || !isPlainObject(devDeps)) return;
+        for (const pkgName of Object.keys(deps)) {
+            if (Object.prototype.hasOwnProperty.call(devDeps, pkgName)) {
                 errors.push({
                     field: `dependencies/${pkgName}`,
                     message: `"${pkgName}" is declared in both dependencies and devDependencies`,
@@ -183,6 +211,12 @@ export class PackageJsonValidator {
             }
         }
     }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 // Export singleton instance

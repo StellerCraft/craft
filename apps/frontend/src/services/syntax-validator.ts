@@ -30,25 +30,41 @@ export class SyntaxValidator {
      * - other → no-op, always valid
      */
     validate(file: GeneratedFile): SyntaxValidationResult {
-        if (file.path.endsWith('.ts')) {
-            return this.validateTypeScript(file.path, file.content);
+        const path = typeof file?.path === 'string' ? file.path : '';
+        const content = typeof file?.content === 'string' ? file.content : '';
+        const normalizedPath = path.toLowerCase();
+
+        if (normalizedPath.endsWith('.tsx')) {
+            return this.validateTypeScript(path, content, ts.ScriptKind.TSX);
         }
-        if (file.path.endsWith('.json')) {
-            return this.validateJSON(file.path, file.content);
+        if (normalizedPath.endsWith('.ts')) {
+            return this.validateTypeScript(path, content, ts.ScriptKind.TS);
+        }
+        if (normalizedPath.endsWith('.json')) {
+            return this.validateJSON(path, content);
         }
         return { valid: true, errors: [] };
     }
 
     /**
-     * Validate TypeScript content using the compiler's syntactic diagnostics only.
+     * Validate TypeScript/TSX content using the compiler's syntactic diagnostics only.
      * No imports are resolved and no type-checking is performed.
      */
-    validateTypeScript(path: string, content: string): SyntaxValidationResult {
+    validateTypeScript(
+        path: string,
+        content: string,
+        scriptKind: ts.ScriptKind = ts.ScriptKind.TS,
+    ): SyntaxValidationResult {
+        if (typeof content !== 'string' || content.trim().length === 0) {
+            return { valid: true, errors: [] };
+        }
+
         const sourceFile = ts.createSourceFile(
             path,
             content,
             ts.ScriptTarget.Latest,
             /* setParentNodes */ true,
+            scriptKind,
         );
 
         // Use the public API: create a program-less diagnostic list via the source file
@@ -75,10 +91,11 @@ export class SyntaxValidator {
 
         const errors: SyntaxValidationError[] = syntacticDiags.map((diag) => ({
             file: path,
-            message:
+            message: this.sanitizeMessage(
                 typeof diag.messageText === 'string'
                     ? diag.messageText
                     : diag.messageText.messageText,
+            ),
             line: diag.start,
         }));
 
@@ -89,6 +106,9 @@ export class SyntaxValidator {
      * Validate JSON content using the native JSON parser.
      */
     validateJSON(path: string, content: string): SyntaxValidationResult {
+        if (typeof content !== 'string' || content.trim().length === 0) {
+            return { valid: true, errors: [] };
+        }
         try {
             JSON.parse(content);
             return { valid: true, errors: [] };
@@ -96,9 +116,22 @@ export class SyntaxValidator {
             const message = e instanceof Error ? e.message : String(e);
             return {
                 valid: false,
-                errors: [{ file: path, message }],
+                errors: [{ file: path, message: this.sanitizeMessage(message) }],
             };
         }
+    }
+
+    /**
+     * Normalize diagnostic messages so internal compiler details and
+     * potentially sensitive source snippets are never surfaced verbatim.
+     */
+    private sanitizeMessage(message: string): string {
+        const firstLine = (message ?? '').split(/\r?\n/)[0] ?? '';
+        const trimmed = firstLine.trim();
+        if (trimmed.length === 0) {
+            return 'Syntax error';
+        }
+        return trimmed.length > 200 ? `${trimmed.slice(0, 200)}…` : trimmed;
     }
 }
 

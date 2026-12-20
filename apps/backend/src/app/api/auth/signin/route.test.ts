@@ -8,6 +8,7 @@
  *   - successful sign-in → 200 with user + session
  *   - rate limit exhaustion → 429 with Retry-After header
  *   - no password or session secret echoed in error responses
+ *   - session establishment edge cases: missing session, timeout, retry
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -159,5 +160,46 @@ describe('POST /api/auth/signin', () => {
     const bodyStr = JSON.stringify(await res.json());
     expect(bodyStr).not.toContain('supersecret123');
     expect(bodyStr).not.toContain('session_secret');
+  });
+
+  it('does not return 200 when credentials are valid but session establishment fails', async () => {
+    mockSignIn.mockResolvedValue({
+      error: null,
+      user: { id: 'user-1', email: 'user@example.com' },
+      session: null,
+    });
+    const { POST } = await import('./route');
+    const res = await POST(makeRequest({ email: 'user@example.com', password: 'correct' }));
+    expect(res.status).not.toBe(200);
+    const body = await res.json();
+    expect(body.session).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain('correct');
+  });
+
+  it('returns a non-200 error response when session establishment times out', async () => {
+    mockSignIn.mockRejectedValue(new Error('Session establishment timed out'));
+    const { POST } = await import('./route');
+    const res = await POST(makeRequest({ email: 'user@example.com', password: 'correct' }));
+    expect(res.status).toBeGreaterThanOrEqual(500);
+    const body = await res.json();
+    expect(body.error).toBeDefined();
+    expect(JSON.stringify(body)).not.toContain('correct');
+  });
+
+  it('allows a retry to succeed after a transient session establishment failure', async () => {
+    mockSignIn
+      .mockRejectedValueOnce(new Error('Transient session store error'))
+      .mockResolvedValueOnce({
+        error: null,
+        user: { id: 'user-1', email: 'user@example.com' },
+        session: { id: 'session-1', userId: 'user-1' },
+      });
+    const { POST } = await import('./route');
+    const first = await POST(makeRequest({ email: 'user@example.com', password: 'correct' }));
+    expect(first.status).toBeGreaterThanOrEqual(500);
+    const second = await POST(makeRequest({ email: 'user@example.com', password: 'correct' }));
+    expect(second.status).toBe(200);
+    const body = await second.json();
+    expect(body.session).toEqual({ id: 'session-1', userId: 'user-1' });
   });
 });

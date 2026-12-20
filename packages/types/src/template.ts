@@ -1,3 +1,5 @@
+import type { StellarNetwork } from './stellar';
+
 export type TemplateCategory = 'dex' | 'lending' | 'payment' | 'asset-issuance';
 
 /** All allowed template categories — use for validation and documentation. */
@@ -19,6 +21,14 @@ export interface Template {
     blockchainType: 'stellar';
     baseRepositoryUrl: string;
     previewImageUrl: string;
+    /**
+     * Optional canonical URL for the template (e.g. its public documentation or
+     * landing page). Consumers should treat this as a normalized absolute URL:
+     * trimmed, lowercased scheme/host, no trailing slash, and no query or
+     * fragment. Values that cannot be normalized to an absolute http(s) URL
+     * should be omitted rather than stored as-is.
+     */
+    canonicalUrl?: string;
     /** Keyword tags used for full-text search and discovery. */
     tags: string[];
     features: TemplateFeature[];
@@ -59,7 +69,7 @@ export interface FeatureToggles {
 }
 
 export interface StellarConfiguration {
-    network: { type: 'enum'; values: ['mainnet', 'testnet']; required: true };
+    network: { type: 'enum'; values: StellarNetwork[]; required: true };
     horizonUrl: { type: 'string'; required: true };
     sorobanRpcUrl: { type: 'string'; required: false };
     assetPairs: { type: 'array'; required: false };

@@ -1,6 +1,21 @@
 import { createClient } from '@/lib/supabase/server';
+import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 
 const MAX_EXPORT_ROWS = 100_000;
+
+/**
+ * System-generated metrics (uptime checks run from cron, no user session) must
+ * bypass RLS. deployment_analytics INSERT is restricted to the deployment owner
+ * (migration 041), so these writes use the service_role key.
+ */
+function createServiceRoleClient() {
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!url || !serviceKey) {
+        throw new Error('Supabase service role configuration is missing');
+    }
+    return createSupabaseClient(url, serviceKey, { auth: { persistSession: false } });
+}
 
 /**
  * Escape a single CSV cell.
@@ -27,7 +42,7 @@ const CACHE_TTL_MS = 60_000;
 
 export class AnalyticsService {
     async recordPageView(deploymentId: string): Promise<void> {
-        const supabase = createClient();
+        const supabase = createServiceRoleClient();
         await supabase.from('deployment_analytics').insert({
             deployment_id: deploymentId,
             metric_type: 'page_view',
@@ -37,7 +52,7 @@ export class AnalyticsService {
     }
 
     async recordUptimeCheck(deploymentId: string, isUp: boolean): Promise<void> {
-        const supabase = createClient();
+        const supabase = createServiceRoleClient();
         await supabase.from('deployment_analytics').insert({
             deployment_id: deploymentId,
             metric_type: 'uptime_check',
@@ -47,7 +62,7 @@ export class AnalyticsService {
     }
 
     async recordTransactionCount(deploymentId: string, count: number): Promise<void> {
-        const supabase = createClient();
+        const supabase = createServiceRoleClient();
         await supabase.from('deployment_analytics').insert({
             deployment_id: deploymentId,
             metric_type: 'transaction_count',

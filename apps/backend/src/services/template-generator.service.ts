@@ -58,6 +58,57 @@ export type GenerationResultWithMetadata = import('@craft/types').GenerationResu
   artifactMetadata?: ArtifactMetadata;
 };
 
+// ── Error sanitization ────────────────────────────────────────────────────────
+
+/**
+ * Maximum length for any error message surfaced to callers. Keeps internal
+ * provider payloads, stack traces, and oversized diagnostics out of responses.
+ */
+const MAX_ERROR_MESSAGE_LENGTH = 300;
+
+/**
+ * Patterns that commonly indicate credentials or internal provider payloads.
+ * Matches are redacted before an error message leaves this service.
+ */
+const SENSITIVE_PATTERNS: RegExp[] = [
+  /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]+/gi,
+  /\bgh[pousr]_[A-Za-z0-9]{16,}/g,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi,
+  /\b(?:api[_-]?key|secret|token|password|authorization)\s*[:=]\s*["']?[^\s"',;]{4,}/gi,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+];
+
+/**
+ * Sanitizes an arbitrary error message so it is safe to return to callers.
+ * Redacts credential-shaped substrings, collapses whitespace, and truncates.
+ */
+export function sanitizeErrorMessage(message: string): string {
+  let sanitized = typeof message === 'string' ? message : String(message ?? '');
+  for (const pattern of SENSITIVE_PATTERNS) {
+    sanitized = sanitized.replace(pattern, '[redacted]');
+  }
+  sanitized = sanitized.replace(/\s+/g, ' ').trim();
+  if (sanitized.length > MAX_ERROR_MESSAGE_LENGTH) {
+    sanitized = `${sanitized.slice(0, MAX_ERROR_MESSAGE_LENGTH - 3)}...`;
+  }
+  return sanitized || 'Unexpected error';
+}
+
+/** Extracts a sanitized message from an unknown thrown value. */
+function toSafeMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  return sanitizeErrorMessage(raw);
+}
+
+/** Detects timeout-shaped errors from downstream services. */
+function isTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
+  return /\btimed?\s?out\b|\btimeout\b/i.test(err.message);
+}
+
 // ── Category → TemplateFamilyId mapping ──────────────────────────────────────
 
 const CATEGORY_TO_FAMILY: Record<TemplateCategory, TemplateFamilyId> = {
@@ -138,14 +189,17 @@ export class TemplateGeneratorService {
       try {
         template = await this._templateService.getTemplate(templateId);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = toSafeMessage(err);
+        const timedOut = isTimeoutError(err);
         return {
           success: false,
           generatedFiles: [],
           errors: [
             {
               file: 'templateId',
-              message: `Failed to load template "${templateId}": ${msg}`,
+              message: timedOut
+                ? `Timed out while loading template "${templateId}"`
+                : `Failed to load template "${templateId}": ${msg}`,
               severity: 'error',
             },
           ],
@@ -171,7 +225,7 @@ export class TemplateGeneratorService {
       try {
         templateFamily = mapCategoryToFamily(template.category);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = toSafeMessage(err);
         return {
           success: false,
           generatedFiles: [],
@@ -193,14 +247,34 @@ export class TemplateGeneratorService {
         runId,
       };
 
-      const cloneResult = await this._cloningService.clone(cloneRequest);
+      let cloneResult: Awaited<ReturnType<TemplateCloningService['clone']>>;
+      try {
+        cloneResult = await this._cloningService.clone(cloneRequest);
+      } catch (err: unknown) {
+        const msg = toSafeMessage(err);
+        const timedOut = isTimeoutError(err);
+        return {
+          success: false,
+          generatedFiles: [],
+          errors: [
+            {
+              file: 'workspace',
+              message: timedOut
+                ? 'Timed out while cloning template workspace'
+                : `Failed to clone template workspace: ${msg}`,
+              severity: 'error',
+            },
+          ],
+        };
+      }
+
       if (!cloneResult.success) {
         return {
           success: false,
           generatedFiles: [],
           errors: cloneResult.errors.map((e) => ({
             file: e.path,
-            message: e.message,
+            message: sanitizeErrorMessage(e.message),
             severity: 'error' as const,
           })),
         };
@@ -224,19 +298,38 @@ export class TemplateGeneratorService {
         };
       }
 
-      // ── Step 7: Validate syntax of generated TS/JSON files ───────────────────
+      // ── Step 7: Validate syntax of generated TS/TSX/JSON files ───────────────
+      // Deterministic ordering: files are validated in the order produced by the
+      // generator, and errors within a file are sorted by line then message so
+      // repeated runs yield identical error payloads.
       const syntaxErrors: import('@craft/types').GenerationError[] = [];
       for (const file of innerResult.generatedFiles) {
-        const result = this._syntaxValidator.validate(file);
+        let result: ReturnType<SyntaxValidator['validate']>;
+        try {
+          result = this._syntaxValidator.validate(file);
+        } catch (err: unknown) {
+          syntaxErrors.push({
+            file: file.path,
+            message: `Syntax validation failed: ${toSafeMessage(err)}`,
+            severity: 'error',
+          });
+          continue;
+        }
         if (!result.valid) {
-          for (const err of result.errors) {
-            syntaxErrors.push({
-              file: err.file,
-              message: err.message,
+          const fileErrors = [...result.errors]
+            .map((err) => ({
+              file: err.file || file.path,
+              message: sanitizeErrorMessage(err.message),
               line: err.line,
-              severity: 'error',
+              severity: 'error' as const,
+            }))
+            .sort((a, b) => {
+              const lineA = a.line ?? Number.MAX_SAFE_INTEGER;
+              const lineB = b.line ?? Number.MAX_SAFE_INTEGER;
+              if (lineA !== lineB) return lineA - lineB;
+              return a.message.localeCompare(b.message);
             });
-          }
+          syntaxErrors.push(...fileErrors);
         }
       }
 
@@ -245,6 +338,21 @@ export class TemplateGeneratorService {
           success: false,
           generatedFiles: innerResult.generatedFiles,
           errors: syntaxErrors,
+        };
+      }
+
+      // ── Step 7b: Guard against empty generated output ────────────────────────
+      if (innerResult.generatedFiles.length === 0) {
+        return {
+          success: false,
+          generatedFiles: [],
+          errors: [
+            {
+              file: 'generatedFiles',
+              message: 'Code generation produced no files',
+              severity: 'error',
+            },
+          ],
         };
       }
 
@@ -264,8 +372,9 @@ export class TemplateGeneratorService {
         artifactMetadata,
       };
     } catch (err: unknown) {
-      // Top-level safety net — never throws to caller
-      const msg = err instanceof Error ? err.message : String(err);
+      // Top-level safety net — never throws to caller. No partial state is
+      // retained between invocations, so callers may safely retry.
+      const msg = toSafeMessage(err);
       return {
         success: false,
         generatedFiles: [],

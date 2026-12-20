@@ -17,6 +17,9 @@ interface ErrorReportFormProps {
 
 type FormStatus = 'idle' | 'submitting' | 'success' | 'error';
 
+const FOCUSABLE_SELECTOR =
+    'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
+
 /**
  * Maximum description length accepted by POST /api/error-reports.
  * Must stay in sync with the backend's zod schema (`description.max(2000)`).
@@ -53,6 +56,8 @@ export function ErrorReportForm({
     const [status, setStatus] = useState<FormStatus>('idle');
     const [submitError, setSubmitError] = useState<string | null>(null);
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const dialogRef = useRef<HTMLDivElement>(null);
+    const doneButtonRef = useRef<HTMLButtonElement>(null);
 
     // Focus the textarea on mount and restore focus to the previously
     // focused element on unmount.
@@ -64,11 +69,42 @@ export function ErrorReportForm({
         };
     }, []);
 
-    // Close the dialog when Escape is pressed while mounted.
+    // Keep focus on the success action once the textarea has been unmounted,
+    // so keyboard users don't lose their place on the page.
+    useEffect(() => {
+        if (status === 'success') {
+            doneButtonRef.current?.focus();
+        }
+    }, [status]);
+
+    // Close the dialog when Escape is pressed while mounted, and trap Tab /
+    // Shift+Tab inside the dialog because it is aria-modal.
     useEffect(() => {
         function handleKeyDown(e: KeyboardEvent) {
             if (e.key === 'Escape') {
                 onClose();
+                return;
+            }
+
+            const dialog = dialogRef.current;
+            if (e.key !== 'Tab' || !dialog) return;
+
+            const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+            if (focusable.length === 0) return;
+
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            const active = document.activeElement;
+            const isInside = active instanceof Node && dialog.contains(active);
+
+            if (e.shiftKey) {
+                if (!isInside || active === first) {
+                    e.preventDefault();
+                    last.focus();
+                }
+            } else if (!isInside || active === last) {
+                e.preventDefault();
+                first.focus();
             }
         }
         document.addEventListener('keydown', handleKeyDown);
@@ -100,6 +136,7 @@ export function ErrorReportForm({
     return (
         /* Backdrop */
         <div
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="error-report-title"
@@ -117,6 +154,7 @@ export function ErrorReportForm({
                             Thanks for letting us know. Our support team will look into it.
                         </p>
                         <button
+                            ref={doneButtonRef}
                             type="button"
                             onClick={onClose}
                             className="mt-2 primary-gradient text-on-primary px-6 py-2.5 rounded-lg font-semibold shadow-md hover:shadow-lg transition-all active:scale-95"

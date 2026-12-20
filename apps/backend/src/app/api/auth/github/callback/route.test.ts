@@ -7,6 +7,8 @@
  *   - state mismatch (wrong value) → redirect error state_mismatch
  *   - GitHub token exchange failure → redirect error token_exchange
  *   - GitHub token exchange network error → redirect error token_exchange
+ *   - GitHub token exchange timeout → redirect error token_exchange
+ *   - GitHub token exchange retry after transient failure → succeeds
  *   - GitHub user fetch non-ok → redirect error user_fetch
  *   - GitHub user fetch missing login → redirect error user_fetch
  *   - no active Craft session → redirect error unauthenticated
@@ -121,6 +123,29 @@ describe('GET /api/auth/github/callback', () => {
         expect(res.headers.get('location')).toContain('reason=token_exchange');
     });
 
+    it('redirects with token_exchange when the token exchange times out', async () => {
+        const timeoutError = new Error('The operation was aborted due to timeout');
+        timeoutError.name = 'TimeoutError';
+        mockFetch.mockRejectedValueOnce(timeoutError);
+        const { GET } = await import('./route');
+        const res = await GET(makeRequest({ code: VALID_CODE, state: VALID_STATE }, VALID_STATE));
+        expect(res.status).toBe(307);
+        expect(res.headers.get('location')).toContain('reason=token_exchange');
+    });
+
+    it('retries the token exchange after a transient failure and succeeds', async () => {
+        mockFetch
+            .mockRejectedValueOnce(new Error('ECONNRESET'))
+            .mockResolvedValueOnce(tokenResponse({ access_token: ACCESS_TOKEN }))
+            .mockResolvedValueOnce(userResponse({ login: GITHUB_LOGIN }));
+        mockGetUser.mockResolvedValue({ data: { user: { id: 'user-1' } } });
+        mockEq.mockResolvedValue({ error: null });
+        const { GET } = await import('./route');
+        const res = await GET(makeRequest({ code: VALID_CODE, state: VALID_STATE }, VALID_STATE));
+        expect(res.status).toBe(307);
+        expect(res.headers.get('location')).toBe('http://localhost/app?github=connected');
+    });
+
     it('redirects with user_fetch when GitHub user endpoint returns non-ok', async () => {
         mockFetch
             .mockResolvedValueOnce(tokenResponse({ access_token: ACCESS_TOKEN }))
@@ -183,21 +208,22 @@ describe('GET /api/auth/github/callback', () => {
             expect.objectContaining({
                 github_connected: true,
                 github_username: GITHUB_LOGIN,
-                github_token_encrypted: `encrypted:${ACCESS_TOKEN}`,
+                github_access_token: `encrypted:${ACCESS_TOKEN}`,
             }),
         );
         expect(mockEq).toHaveBeenCalledWith('id', 'user-1');
     });
 
-    it('succeeds when installation_id is also present in the callback URL', async () => {
+    it('still succeeds when installation_id is present in the callback params', async () => {
         setupHappyPath();
         const { GET } = await import('./route');
         const res = await GET(
             makeRequest(
-                { code: VALID_CODE, state: VALID_STATE, installation_id: '12345', setup_action: 'install' },
+                { code: VALID_CODE, state: VALID_STATE, installation_id: '12345' },
                 VALID_STATE,
             ),
         );
+        expect(res.status).toBe(307);
         expect(res.headers.get('location')).toBe('http://localhost/app?github=connected');
     });
 });

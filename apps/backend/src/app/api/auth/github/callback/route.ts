@@ -26,6 +26,7 @@
  * Reasons:
  *   missing_code        — no `code` param in the callback URL
  *   state_mismatch      — CSRF state check failed
+ *   access_denied       — user denied the GitHub authorisation request
  *   token_exchange      — GitHub rejected the code exchange
  *   insufficient_scopes — token is missing required repository scopes
  *   user_fetch          — could not retrieve GitHub user info
@@ -69,19 +70,25 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
     const code = searchParams.get('code');
     const state = searchParams.get('state');
+    const oauthError = searchParams.get('error');
 
-    // ── 1. Require code ───────────────────────────────────────────────────────
+    // ── 1. Handle explicit denial from GitHub ─────────────────────────────────
+    if (oauthError === 'access_denied') {
+        return redirectErrorAndClear(origin, 'access_denied');
+    }
+
+    // ── 2. Require code ───────────────────────────────────────────────────────
     if (!code) {
         return redirectErrorAndClear(origin, 'missing_code');
     }
 
-    // ── 2. CSRF state check ───────────────────────────────────────────────────
+    // ── 3. CSRF state check ───────────────────────────────────────────────────
     const storedState = req.cookies.get(STATE_COOKIE)?.value;
     if (!storedState || !state || storedState !== state) {
         return redirectErrorAndClear(origin, 'state_mismatch');
     }
 
-    // ── 3. Exchange code for access token ─────────────────────────────────────
+    // ── 4. Exchange code for access token ─────────────────────────────────────
     let accessToken: string;
     try {
         const tokenRes = await fetch(GITHUB_TOKEN_URL, {
@@ -116,7 +123,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         return redirectErrorAndClear(origin, 'token_exchange');
     }
 
-    // ── 4. Validate OAuth scopes ──────────────────────────────────────────────
+    // ── 5. Validate OAuth scopes ──────────────────────────────────────────────
     // The token must grant `repo` and `read:user` before any deployment work
     // is attempted. Missing scopes redirect to re-authorization rather than
     // surfacing a mid-deployment failure.
@@ -137,7 +144,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         return redirectErrorAndClear(origin, reason);
     }
 
-    // ── 5. Fetch GitHub username ──────────────────────────────────────────────
+    // ── 6. Fetch GitHub username ──────────────────────────────────────────────
     let githubUsername: string;
     try {
         const userRes = await fetch(GITHUB_USER_URL, {
@@ -162,7 +169,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         return redirectErrorAndClear(origin, 'user_fetch');
     }
 
-    // ── 6. Require an active Craft session ────────────────────────────────────
+    // ── 7. Require an active Craft session ────────────────────────────────────
     const supabase = createClient();
     const { data: { user } } = await supabase.auth.getUser();
 
@@ -170,7 +177,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         return redirectErrorAndClear(origin, 'unauthenticated');
     }
 
-    // ── 7. Persist connection on the profile ──────────────────────────────────
+    // ── 8. Persist connection on the profile ──────────────────────────────────
     const { error: dbError } = await supabase
         .from('profiles')
         .update({
@@ -185,7 +192,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         return redirectErrorAndClear(origin, 'db_error');
     }
 
-    // ── 8. Clear state cookie and redirect to success ─────────────────────────
+    // ── 9. Clear state cookie and redirect to success ─────────────────────────
     const response = NextResponse.redirect(`${origin}/app?github=connected`);
     return clearStateCookie(response);
 }

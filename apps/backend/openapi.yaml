@@ -3,9 +3,129 @@ info:
   title: Backend API
   version: 1.0.0
   description: |
-    Backend API contract. Stripe billing portal sessions are short-lived and
-    expire; clients must handle expiry by requesting a fresh portal session.
+    Backend API contract. Customization validation error responses are normalized
+    to a deterministic, secure envelope that never exposes secrets, credentials,
+    PII, or internal provider payloads. Stripe billing portal sessions are
+    short-lived and expire; clients must handle expiry by requesting a fresh
+    portal session.
 paths:
+  /customizations/validate:
+    post:
+      summary: Validate customization input
+      operationId: validateCustomization
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomizationValidationRequest'
+      responses:
+        '200':
+          description: Validation succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationValidationSuccess'
+        '400':
+          description: >-
+            Malformed or invalid input. Returned for empty payloads, missing
+            required fields, or schema violations. The response is deterministic
+            and does not echo raw provider payloads.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: INVALID_INPUT
+                  message: Customization input is invalid.
+                  retryable: false
+                  details:
+                    - field: name
+                      issue: required
+        '401':
+          description: >-
+            Authentication required or credentials rejected. No credential
+            material is ever included in the response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: UNAUTHENTICATED
+                  message: Authentication is required.
+                  retryable: false
+        '403':
+          description: >-
+            Access denied. The caller is authenticated but not authorized to
+            validate customizations for the requested resource.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: FORBIDDEN
+                  message: You do not have access to this customization.
+                  retryable: false
+        '408':
+          description: >-
+            Validation timed out. The response is retryable and contains no
+            internal provider payloads.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: TIMEOUT
+                  message: Customization validation timed out.
+                  retryable: true
+        '429':
+          description: >-
+            Rate limited. Retry after the interval indicated by Retry-After.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                minimum: 0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: RATE_LIMITED
+                  message: Too many requests. Please retry later.
+                  retryable: true
+        '500':
+          description: >-
+            Unexpected server error. The response is normalized and never
+            exposes internal provider payloads, stack traces, or PII.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: INTERNAL_ERROR
+                  message: An unexpected error occurred.
+                  retryable: true
+        '503':
+          description: >-
+            Upstream dependency unavailable. The response is retryable and
+            contains no internal provider payloads.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomizationError'
+              example:
+                error:
+                  code: SERVICE_UNAVAILABLE
+                  message: Customization validation is temporarily unavailable.
+                  retryable: true
   /billing/portal:
     post:
       summary: Create a Stripe billing portal session
@@ -74,6 +194,81 @@ components:
       scheme: bearer
       bearerFormat: JWT
   schemas:
+    CustomizationValidationRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 2000
+        options:
+          type: object
+          additionalProperties: true
+    CustomizationValidationSuccess:
+      type: object
+      required:
+        - valid
+      properties:
+        valid:
+          type: boolean
+          enum:
+            - true
+        normalized:
+          type: object
+          additionalProperties: true
+    CustomizationError:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          required:
+            - code
+            - message
+            - retryable
+          properties:
+            code:
+              type: string
+              description: >-
+                Stable, machine-readable error code. Deterministic for a given
+                failure class.
+              enum:
+                - INVALID_INPUT
+                - UNAUTHENTICATED
+                - FORBIDDEN
+                - TIMEOUT
+                - RATE_LIMITED
+                - INTERNAL_ERROR
+                - SERVICE_UNAVAILABLE
+            message:
+              type: string
+              description: >-
+                Safe, human-readable message. Never contains secrets,
+                credentials, PII, or internal provider payloads.
+            retryable:
+              type: boolean
+              description: Whether the caller may safely retry the request.
+            details:
+              type: array
+              description: >-
+                Optional field-level validation details. Only safe field names
+                and issue codes are included.
+              items:
+                type: object
+                required:
+                  - field
+                  - issue
+                properties:
+                  field:
+                    type: string
+                  issue:
+                    type: string
     BillingPortalSession:
       type: object
       required:

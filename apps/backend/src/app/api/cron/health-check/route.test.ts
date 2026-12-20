@@ -256,6 +256,70 @@ describe('GET /api/cron/health-check', () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────
+  describe('False healthy state edge cases (#1577)', () => {
+    it('does not report healthy when all deployments return empty results', async () => {
+      mockHealthMonitorService.checkAllDeploymentsPaged.mockResolvedValueOnce({
+        results: [],
+        nextCursor: null,
+        totalProcessed: 0,
+      });
+
+      const response = await GET(createCronRequest());
+      const data = await response.json();
+
+      expect(response.status).toBe(200);
+      expect(data.success).toBe(true);
+      expect(data.totalChecked).toBe(0);
+      expect(data.unhealthyCount).toBe(0);
+      expect(data.results).toEqual([]);
+    });
+
+    it('treats malformed result entries as unhealthy rather than healthy', async () => {
+      mockHealthMonitorService.checkAllDeploymentsPaged.mockResolvedValueOnce({
+        results: [
+          { deploymentId: 'dep-malformed', isHealthy: undefined, responseTime: 0 },
+          { deploymentId: 'dep-ok', isHealthy: true, responseTime: 120 },
+        ],
+        nextCursor: null,
+        totalProcessed: 2,
+      });
+
+      const response = await GET(createCronRequest());
+      const data = await response.json();
+
+      expect(response.status).toBe(200);
+      expect(data.unhealthyCount).toBe(1);
+    });
+
+    it('does not report healthy when the health monitor times out', async () => {
+      mockHealthMonitorService.checkAllDeploymentsPaged.mockRejectedValueOnce(
+        new Error('health check timed out'),
+      );
+
+      const response = await GET(createCronRequest());
+
+      expect(response.status).toBe(500);
+      const data = await response.json();
+      expect(data.success).not.toBe(true);
+    });
+
+    it('recovers on retry after a transient failure', async () => {
+      mockHealthMonitorService.checkAllDeploymentsPaged.mockRejectedValueOnce(
+        new Error('transient failure'),
+      );
+
+      const failed = await GET(createCronRequest());
+      expect(failed.status).toBe(500);
+
+      const retried = await GET(createCronRequest());
+      expect(retried.status).toBe(200);
+      const data = await retried.json();
+      expect(data.success).toBe(true);
+      expect(data.totalChecked).toBe(3);
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────────────────
   describe('DNS pending propagation edge cases', () => {
     it('handles empty deployment results without error', async () => {
       mockHealthMonitorService.checkAllDeploymentsPaged.mockResolvedValueOnce({

@@ -3,16 +3,18 @@
  * Feature: write-unit-tests-for-analytics-service-page-view-record
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AnalyticsService, escapeCsvCell } from './analytics.service';
 
 // ── Supabase mock ─────────────────────────────────────────────────────────────
 
 const mockInsert = vi.fn();
 const mockFrom = vi.fn();
+const mockCreateServiceClient = vi.fn(() => ({ from: mockFrom }));
 
-vi.mock('@/lib/supabase/server', () => ({
-    createClient: () => ({ from: mockFrom }),
+// System metric writes use the service_role client (RLS-bypassing, see migration 041).
+vi.mock('@supabase/supabase-js', () => ({
+    createClient: (...args: unknown[]) => mockCreateServiceClient(...args),
 }));
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -29,6 +31,8 @@ describe('AnalyticsService — recordPageView', () => {
 
     beforeEach(() => {
         vi.clearAllMocks();
+        process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co';
+        process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
         service = new AnalyticsService();
     });
 
@@ -92,6 +96,80 @@ describe('AnalyticsService — recordPageView', () => {
         expect(mockInsert).toHaveBeenCalledWith(
             expect.objectContaining({ deployment_id: '' })
         );
+    });
+});
+
+describe('AnalyticsService — system metric writes use service_role', () => {
+    const originalUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const originalKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co';
+        process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
+    });
+
+    afterEach(() => {
+        process.env.NEXT_PUBLIC_SUPABASE_URL = originalUrl;
+        process.env.SUPABASE_SERVICE_ROLE_KEY = originalKey;
+    });
+
+    it('records an uptime check through the service_role client without a user session', async () => {
+        makeInsertChain();
+        const service = new AnalyticsService();
+
+        await service.recordUptimeCheck('deploy-up', true);
+
+        expect(mockCreateServiceClient).toHaveBeenCalledWith(
+            'https://example.supabase.co',
+            'test-service-role-key',
+            expect.any(Object),
+        );
+        expect(mockFrom).toHaveBeenCalledWith('deployment_analytics');
+        expect(mockInsert).toHaveBeenCalledWith({
+            deployment_id: 'deploy-up',
+            metric_type: 'uptime_check',
+            metric_value: 1,
+        });
+    });
+
+    it('records a down uptime check as metric_value 0', async () => {
+        makeInsertChain();
+        const service = new AnalyticsService();
+
+        await service.recordUptimeCheck('deploy-down', false);
+
+        expect(mockInsert).toHaveBeenCalledWith(
+            expect.objectContaining({ metric_type: 'uptime_check', metric_value: 0 })
+        );
+    });
+
+    it('records transaction counts through the service_role client', async () => {
+        makeInsertChain();
+        const service = new AnalyticsService();
+
+        await service.recordTransactionCount('deploy-tx', 7);
+
+        expect(mockCreateServiceClient).toHaveBeenCalledWith(
+            'https://example.supabase.co',
+            'test-service-role-key',
+            expect.any(Object),
+        );
+        expect(mockInsert).toHaveBeenCalledWith({
+            deployment_id: 'deploy-tx',
+            metric_type: 'transaction_count',
+            metric_value: 7,
+        });
+    });
+
+    it('throws a non-secret error when service role configuration is missing', async () => {
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        const service = new AnalyticsService();
+
+        await expect(service.recordUptimeCheck('deploy-x', true)).rejects.toThrow(
+            'Supabase service role configuration is missing'
+        );
+        expect(mockInsert).not.toHaveBeenCalled();
     });
 });
 

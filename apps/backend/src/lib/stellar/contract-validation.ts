@@ -77,6 +77,16 @@ function verifyStrKeyChecksum(address: string): { valid: boolean; decoded?: Uint
  * @returns Validation result with validity and reason if invalid
  */
 export function validateContractAddress(address: string): ContractValidationResult {
+    // Non-string input (e.g. from untyped form state) cannot be inspected further.
+    // Mirrors the frontend copy (parity enforced by contract-validation.parity.test.ts).
+    if (address !== undefined && address !== null && typeof address !== 'string') {
+        return {
+            valid: false,
+            reason: 'Contract address must be a string',
+            code: 'CONTRACT_ADDRESS_NOT_STRING',
+        };
+    }
+
     // 1. Whitespace check (before empty check so we catch whitespace-only strings)
     if (/\s/.test(address)) {
         return {
