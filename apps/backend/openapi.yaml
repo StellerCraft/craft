@@ -3,11 +3,46 @@ info:
   title: Backend API
   version: 1.0.0
   description: |
-    Backend API contract. Customization validation error responses are normalized
-    to a deterministic, secure envelope that never exposes secrets, credentials,
-    PII, or internal provider payloads. Stripe billing portal sessions are
-    short-lived and expire; clients must handle expiry by requesting a fresh
-    portal session.
+    API for the Craft application.
+
+    ## Request size limits
+
+    All request size limits are enforced server-side; clients cannot bypass them.
+    Requests exceeding a limit are rejected with `413 Payload Too Large`.
+    Default limits (see `validate-request-size.ts`):
+
+    - `MAX_JSON_BODY_BYTES` — 1 MB (1,048,576 bytes) for JSON request bodies
+    - `MAX_MULTIPART_BODY_BYTES` — 10 MB (10,485,760 bytes) for multipart/form-data bodies
+    - `MAX_URL_LENGTH` — 2,048 characters for request URLs
+    - `MAX_HEADER_BYTES` — 16 KB (16,384 bytes) for request headers
+
+    ## Branding upload constraints
+
+    Branding asset uploads are limited to 2 MB (`MAX_BRANDING_UPLOAD_BYTES`).
+    Accepted file types: `image/png`, `image/jpeg`, `image/svg+xml`, `image/webp`.
+    Uploads that exceed the size limit return `413`; uploads with an unsupported
+    file type or otherwise invalid payload return `422`.
+
+    ## Profile field validation
+
+    Profile fields are validated server-side. Empty or whitespace-only values
+    are rejected with `422`; malformed values (e.g. invalid email or URL) return
+    `422` with a field-level error. Unauthorized updates return `401`/`403`.
+
+    ## Profile cache invalidation
+
+    Successful profile updates invalidate the cached profile for the
+    authenticated user before the response is returned, so subsequent reads
+    observe the new values. Cache invalidation is best-effort and idempotent:
+    if the cache backend is unavailable or times out, the update still succeeds
+    and the stale entry is evicted on the next read. Failed or rejected updates
+    (e.g. `401`, `403`, `422`) never invalidate the cache.
+
+    Backend API contract. Stripe billing portal sessions are short-lived and
+    expire; clients must handle expiry by requesting a fresh portal session.
+servers:
+  - url: /api
+    description: API base path
 paths:
   /templates:
     get:
@@ -37,55 +72,64 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-  /domains:
-    post:
-      summary: Add a custom domain
+  /profile:
+    patch:
+      summary: Update profile fields
       description: |
-        Registers a custom domain for the authenticated account. Domain names are
-        normalized (lowercased, trailing dot removed) before validation. Duplicate
-        domain records are rejected with `409 Conflict`; malformed domain names
-        return `422 Unprocessable Entity`.
-      operationId: createDomain
+        Updates the authenticated user's profile fields. Validation is enforced
+        server-side: empty or whitespace-only values and malformed values are
+        rejected with `422` and a field-level error. Unauthorized requests are
+        rejected with `401`; requests for another user's profile are rejected
+        with `403`.
+
+        On success the cached profile for the authenticated user is invalidated
+        before the response is returned. Invalidation is idempotent and
+        best-effort: a cache backend timeout or failure does not fail the
+        update, and the stale entry is evicted on the next read. Rejected
+        updates never invalidate the cache.
+      operationId: updateProfile
       tags:
-        - Domains
+        - Profile
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
-              type: object
-              required:
-                - domain
-              properties:
-                domain:
-                  type: string
-                  description: Custom domain name (e.g. `example.com`).
+              $ref: '#/components/schemas/ProfileUpdate'
       responses:
-        '201':
-          description: Domain created
+        '200':
+          description: Profile updated successfully
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Domain'
+                $ref: '#/components/schemas/Profile'
         '401':
-          description: Unauthorized.
+          description: Unauthorized
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '409':
-          description: Conflict - a domain record with this name already exists.
+        '403':
+          description: Forbidden - cannot update another user's profile
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: Unprocessable entity - malformed or invalid domain name.
+          description: |
+            Unprocessable entity - validation failed. Returned for empty or
+            whitespace-only values and malformed field values.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
-  /billing/portal:
+                $ref: '#/components/schemas/ValidationError'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /cron/cleanup:
     post:
       summary: Create a Stripe billing portal session
       description: |

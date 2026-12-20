@@ -5,10 +5,16 @@ import { authService } from '@/services/auth.service';
 import { resolveIpAddress } from '@/lib/api/logger';
 
 const profileUpdateSchema = z.object({
-    fullName: z.string().min(1).max(100).optional(),
-    avatarUrl: z.string().url().optional(),
-    email: z.string().email().optional(),
+    fullName: z.string().trim().min(1).max(100).optional(),
+    avatarUrl: z.string().trim().url().max(2048).optional(),
+    email: z.string().trim().toLowerCase().email().max(254).optional(),
 }).strict();
+
+const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' } as const;
+
+function jsonNoStore(body: unknown, init?: { status?: number }) {
+    return NextResponse.json(body, { ...init, headers: NO_STORE_HEADERS });
+}
 
 export const GET = withAuth(async (req: NextRequest, { user, log }) => {
     const ipAddress = resolveIpAddress(req);
@@ -28,13 +34,13 @@ export const GET = withAuth(async (req: NextRequest, { user, log }) => {
     try {
         const profile = await authService.getCurrentUser();
         if (!profile) {
-            return NextResponse.json({ error: 'Profile not found' }, { status: 404 });
+            return jsonNoStore({ error: 'Profile not found' }, { status: 404 });
         }
-        return NextResponse.json(profile);
+        return jsonNoStore(profile);
     } catch (error: any) {
         log.error('Error reading profile', error);
-        return NextResponse.json(
-            { error: error.message || 'Failed to read profile' },
+        return jsonNoStore(
+            { error: 'Failed to read profile' },
             { status: 500 }
         );
     }
@@ -42,24 +48,41 @@ export const GET = withAuth(async (req: NextRequest, { user, log }) => {
 
 export const PATCH = withAuth(async (req: NextRequest, { user, log }) => {
     const ipAddress = resolveIpAddress(req);
-    const body = await req.json();
+
+    let body: unknown;
+    try {
+        body = await req.json();
+    } catch {
+        return jsonNoStore({ error: 'Malformed JSON body' }, { status: 400 });
+    }
+
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        return jsonNoStore({ error: 'Invalid input' }, { status: 400 });
+    }
+
     const parsed = profileUpdateSchema.safeParse(body);
 
     if (!parsed.success) {
-        return NextResponse.json(
+        return jsonNoStore(
             { error: 'Invalid input', details: parsed.error.flatten().fieldErrors },
             { status: 400 }
         );
     }
 
-    if (Object.keys(parsed.data).length === 0) {
-        return NextResponse.json({ error: 'No fields to update' }, { status: 400 });
+    const definedEntries = Object.entries(parsed.data).filter(
+        ([, value]) => value !== undefined
+    );
+
+    if (definedEntries.length === 0) {
+        return jsonNoStore({ error: 'No fields to update' }, { status: 400 });
     }
 
+    const updateData = Object.fromEntries(definedEntries) as z.infer<typeof profileUpdateSchema>;
+
     // Emit audit log for PII write (email field if present)
-    const updatedFields = Object.keys(parsed.data);
+    const updatedFields = Object.keys(updateData);
     const piiFields = updatedFields.filter(field => field === 'email');
-    
+
     if (piiFields.length > 0) {
         log.audit({
             userId: user.id,
@@ -74,12 +97,12 @@ export const PATCH = withAuth(async (req: NextRequest, { user, log }) => {
     }
 
     try {
-        const updated = await authService.updateProfile(user.id, parsed.data);
-        return NextResponse.json(updated);
+        const updated = await authService.updateProfile(user.id, updateData);
+        return jsonNoStore(updated);
     } catch (error: any) {
         log.error('Error updating profile', error);
-        return NextResponse.json(
-            { error: error.message || 'Failed to update profile' },
+        return jsonNoStore(
+            { error: 'Failed to update profile' },
             { status: 500 }
         );
     }
