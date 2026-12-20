@@ -41,3 +41,7 @@ The generated `src/lib/payment.ts` helper accepts an optional `memo` on `Payment
 - Omitting `memo` or passing an empty string sends the payment without a memo.
 - Memos must be strings of at most 28 UTF-8 bytes; other values are rejected before any Horizon request is made.
 - The helper does not retry failed submissions automatically; callers should inspect the error and retry with a fresh `PaymentRequest` when appropriate.
+
+## Payment Amounts
+
+`PaymentRequest.amount` must be a positive decimal string with at most 7 fractional digits, matching Stellar's stroop precision. The maximum supported amount is `922337203685.4775807`. Invalid, zero, over-precision, and out-of-range amounts are rejected before any Horizon request is made. Amounts are validated as decimal strings and passed through without floating-point conversion.

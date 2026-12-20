@@ -372,6 +372,14 @@ describe('CodeGeneratorService', () => {
             expect(content).toContain('Operation.payment');
         });
 
+        it('payment.ts validates positive amounts at Stellar precision and range', () => {
+            const content = getFile(svc.generate(makeRequest('payment-gateway', makeConfig())).generatedFiles, 'src/lib/payment.ts');
+            expect(content).toContain('validatePaymentAmount');
+            expect(content).toContain('PAYMENT_DECIMALS = 7');
+            expect(content).toContain('MAX_PAYMENT_STROOPS');
+            expect(content).toContain('const amount = validatePaymentAmount(request.amount)');
+        });
+
         it('payment.ts imports stellar-sdk', () => {
             const content = getFile(svc.generate(makeRequest('payment-gateway', makeConfig())).generatedFiles, 'src/lib/payment.ts');
             expect(content).toContain("from 'stellar-sdk'");
