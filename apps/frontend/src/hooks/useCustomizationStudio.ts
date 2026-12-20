@@ -28,10 +28,14 @@ export interface UseCustomizationStudioReturn {
   config: CustomizationConfig;
   isDirty: boolean;
   saveState: SaveState;
+  saveError: string | null;
   loadError: string | null;
   loading: boolean;
+  networkSwitchError: string | null;
+  isSwitchingNetwork: boolean;
   setConfig: (config: CustomizationConfig) => void;
   save: (next?: CustomizationConfig) => Promise<void>;
+  switchNetwork: (network: string) => Promise<boolean>;
 }
 
 const DEFAULT_CONFIG: CustomizationConfig = {
@@ -56,6 +60,63 @@ const DEFAULT_CONFIG: CustomizationConfig = {
 const AUTO_SAVE_DELAY_MS = 2000;
 const SAVED_INDICATOR_DELAY_MS = 2000;
 const REQUEST_TIMEOUT_MS = 15000;
+
+const VALID_NETWORKS = ['testnet', 'mainnet', 'futurenet'] as const;
+type StellarNetwork = (typeof VALID_NETWORKS)[number];
+
+const NETWORK_HORIZON_URLS: Record<StellarNetwork, string> = {
+  testnet: 'https://horizon-testnet.stellar.org',
+  mainnet: 'https://horizon.stellar.org',
+  futurenet: 'https://horizon-futurenet.stellar.org',
+};
+
+function isValidNetwork(value: unknown): value is StellarNetwork {
+  return typeof value === 'string' && (VALID_NETWORKS as readonly string[]).includes(value);
+}
+
+/**
+ * Deterministic deep equality for customization configs.
+ *
+ * Avoids JSON.stringify key-ordering pitfalls and treats undefined/absent
+ * optional fields consistently. Only plain JSON-like values are expected.
+ */
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (typeof a !== typeof b) return false;
+  if (typeof a !== 'object') return false;
+
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b)) return false;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aKeys = Object.keys(aObj).filter((k) => aObj[k] !== undefined);
+  const bKeys = Object.keys(bObj).filter((k) => bObj[k] !== undefined);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bObj, key)) return false;
+    if (!deepEqual(aObj[key], bObj[key])) return false;
+  }
+  return true;
+}
+
+/**
+ * Sanitized error message for save failures. Never leaks provider payloads.
+ */
+function sanitizeSaveError(status?: number): string {
+  if (status === 401 || status === 403) return 'You do not have permission to save this draft.';
+  if (status === 408 || status === 504) return 'Save timed out. Please retry.';
+  if (status && status >= 500) return 'Server error while saving. Please retry.';
+  if (status) return `Save failed (${status}).`;
+  return 'Network error while saving. Please retry.';
+}
 
 /**
  * Normalizes an untrusted draft payload into a complete CustomizationConfig.
@@ -151,8 +212,11 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
   const [config, setConfigState] = useState<CustomizationConfig>(DEFAULT_CONFIG);
   const [savedSnapshot, setSavedSnapshot] = useState<CustomizationConfig>(DEFAULT_CONFIG);
   const [saveState, setSaveState] = useState<SaveState>('idle');
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [networkSwitchError, setNetworkSwitchError] = useState<string | null>(null);
+  const [isSwitchingNetwork, setIsSwitchingNetwork] = useState(false);
 
   const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statusResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -163,6 +227,10 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
   const activeLoadVersion = useRef(0);
   const activeSaveVersion = useRef(0);
   const loadAbort = useRef<AbortController | null>(null);
+  const configRef = useRef<CustomizationConfig>(DEFAULT_CONFIG);
+  const savedSnapshotRef = useRef<CustomizationConfig>(DEFAULT_CONFIG);
+  const networkSwitchRequestId = useRef(0);
+  const isSwitchingNetworkRef = useRef(false);
 
   templateIdRef.current = templateId;
 
@@ -224,6 +292,8 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
         if (!isCurrent()) return;
         if (res.status === 404) {
           // No draft yet — fall back to normalized defaults
+          configRef.current = DEFAULT_CONFIG;
+          savedSnapshotRef.current = DEFAULT_CONFIG;
           setConfigState(DEFAULT_CONFIG);
           setSavedSnapshot(DEFAULT_CONFIG);
           return;
@@ -244,6 +314,8 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
             ? (payload as { customizationConfig?: unknown }).customizationConfig
             : payload;
         const cfg = normalizeConfig(rawConfig);
+        configRef.current = cfg;
+        savedSnapshotRef.current = cfg;
         setConfigState(cfg);
         setSavedSnapshot(cfg);
       } catch (err) {
@@ -275,7 +347,7 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
     };
   }, [templateId, cancelStatusReset, clearSavedIndicator]);
 
-  const isDirty = JSON.stringify(config) !== JSON.stringify(savedSnapshot);
+  const isDirty = !deepEqual(config, savedSnapshot);
 
   /**
    * Persists a draft snapshot to the server and applies the result only if the
@@ -287,6 +359,7 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
       activeSaveVersion.current = version;
       clearSavedIndicator();
       setSaveState('saving');
+      setSaveError(null);
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -306,14 +379,18 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
         if (!isCurrent()) return;
         if (!res.ok) {
           setSaveState('error');
+          setSaveError(sanitizeSaveError(res.status));
           return;
         }
+        savedSnapshotRef.current = configToSave;
         setSavedSnapshot(configToSave);
         setSaveState('saved');
+        setSaveError(null);
         scheduleSavedIndicatorReset();
-      } catch {
+      } catch (err) {
         if (!isCurrent()) return;
         setSaveState('error');
+        setSaveError(isAbortError(err) ? sanitizeSaveError(408) : sanitizeSaveError());
       } finally {
         clearTimeout(timeoutId);
       }
@@ -332,14 +409,14 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
    */
   const save = useCallback(
     async (next?: CustomizationConfig) => {
-      const configToSave = next ?? config;
+      const configToSave = next ?? configRef.current;
       if (autoSaveTimer.current) {
         clearTimeout(autoSaveTimer.current);
         autoSaveTimer.current = null;
       }
       await persistDraft(configToSave, templateId);
     },
-    [config, templateId, persistDraft],
+    [templateId, persistDraft],
   );
 
   /**
@@ -358,9 +435,11 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
    */
   const setConfig = useCallback(
     (next: CustomizationConfig) => {
+      configRef.current = next;
       setConfigState(next);
       cancelStatusReset();
       setSaveState('idle');
+      setSaveError(null);
       clearSavedIndicator();
 
       const saveTemplateId = templateId;
@@ -376,5 +455,103 @@ export function useCustomizationStudio(templateId: string): UseCustomizationStud
     [templateId, persistDraft, clearSavedIndicator],
   );
 
-  return { config, isDirty, saveState, loadError, loading, setConfig, save };
+  /**
+   * Atomically switches the Stellar network.
+   *
+   * Validates the target network before any optimistic update, then persists
+   * the change. On malformed input, denied access, timeout, or any other
+   * failure, the previous network is restored and a sanitized error is surfaced.
+   * Returns true when the switch was persisted, false otherwise.
+   */
+  const switchNetwork = useCallback(
+    async (network: string): Promise<boolean> => {
+      if (isSwitchingNetworkRef.current) return false;
+
+      if (!isValidNetwork(network)) {
+        setNetworkSwitchError('Invalid network selection.');
+        return false;
+      }
+
+      const previousConfig = configRef.current;
+      const previousNetwork = previousConfig.stellar?.network;
+      if (previousNetwork === network) {
+        setNetworkSwitchError(null);
+        return true;
+      }
+
+      const optimisticConfig: CustomizationConfig = {
+        ...previousConfig,
+        stellar: {
+          ...previousConfig.stellar,
+          network,
+          horizonUrl: NETWORK_HORIZON_URLS[network],
+        },
+      };
+
+      isSwitchingNetworkRef.current = true;
+      setIsSwitchingNetwork(true);
+      setNetworkSwitchError(null);
+      const requestId = ++networkSwitchRequestId.current;
+
+      // Optimistic update only after validation succeeded.
+      configRef.current = optimisticConfig;
+      setConfigState(optimisticConfig);
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+      try {
+        const res = await fetch(`/api/drafts/${templateId}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(optimisticConfig),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const err = new Error(sanitizeSaveError(res.status)) as Error & { status?: number };
+          err.status = res.status;
+          throw err;
+        }
+        if (isMounted.current && requestId === networkSwitchRequestId.current) {
+          savedSnapshotRef.current = optimisticConfig;
+          setSavedSnapshot(optimisticConfig);
+          setSaveState('saved');
+          setSaveError(null);
+          scheduleSavedIndicatorReset();
+        }
+        return true;
+      } catch (err: any) {
+        if (isMounted.current && requestId === networkSwitchRequestId.current) {
+          // Roll back to the previous network on any failure.
+          configRef.current = previousConfig;
+          setConfigState(previousConfig);
+          setNetworkSwitchError(
+            isAbortError(err) ? sanitizeSaveError(408) : sanitizeSaveError(err?.status),
+          );
+        }
+        return false;
+      } finally {
+        clearTimeout(timeoutId);
+        if (requestId === networkSwitchRequestId.current) {
+          isSwitchingNetworkRef.current = false;
+          if (isMounted.current) setIsSwitchingNetwork(false);
+        }
+      }
+    },
+    [templateId, scheduleSavedIndicatorReset],
+  );
+
+  return {
+    config,
+    isDirty,
+    saveState,
+    saveError,
+    loadError,
+    loading,
+    networkSwitchError,
+    isSwitchingNetwork,
+    setConfig,
+    save,
+    switchNetwork,
+  };
 }

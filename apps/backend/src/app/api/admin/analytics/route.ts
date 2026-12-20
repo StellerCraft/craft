@@ -54,7 +54,24 @@ export const GET = withRole('admin', async (req: NextRequest) => {
     if (startDate) query = query.gte('recorded_at', startDate.toISOString());
     if (endDate) query = query.lte('recorded_at', endDate.toISOString());
 
-    const { data, error } = await query.order('recorded_at', { ascending: false }).limit(1000);
+    let data: Array<{
+        metric_type: string;
+        metric_value: number;
+        recorded_at: string;
+        deployment_id: string | null;
+    }> | null = null;
+    let error: { message?: string } | null = null;
+
+    try {
+        const result = await query.order('recorded_at', { ascending: false }).limit(1000);
+        data = result.data;
+        error = result.error;
+    } catch {
+        return NextResponse.json(
+            { error: 'Failed to fetch analytics' },
+            { status: 500 }
+        );
+    }
 
     if (error) {
         return NextResponse.json(
@@ -63,14 +80,27 @@ export const GET = withRole('admin', async (req: NextRequest) => {
         );
     }
 
+    const rows = data ?? [];
+
+    if (rows.length === 0) {
+        return NextResponse.json({
+            total: 0,
+            aggregates: {},
+            rows: [],
+        });
+    }
+
     const totals: Record<string, number> = {};
-    for (const row of data ?? []) {
-        totals[row.metric_type] = (totals[row.metric_type] ?? 0) + row.metric_value;
+    for (const row of rows) {
+        const value = typeof row.metric_value === 'number' && Number.isFinite(row.metric_value)
+            ? row.metric_value
+            : 0;
+        totals[row.metric_type] = (totals[row.metric_type] ?? 0) + value;
     }
 
     return NextResponse.json({
-        total: data?.length ?? 0,
+        total: rows.length,
         aggregates: totals,
-        rows: data ?? [],
+        rows,
     });
 });

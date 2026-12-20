@@ -22,6 +22,12 @@ const DEFAULT_CONFIG: CustomizationConfig = {
 
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const STELLAR_NETWORKS = new Set(['testnet', 'mainnet', 'futurenet']);
+const FEATURE_KEYS = [
+    'enableCharts',
+    'enableTransactionHistory',
+    'enableAnalytics',
+    'enableNotifications',
+] as const;
 
 function isPlainObject(value: unknown): value is Record<string, any> {
     return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -115,6 +121,62 @@ export function normalizeDraftConfig(raw: unknown): CustomizationConfig {
 }
 
 /**
+ * Validate a config shape before persisting. Throws on malformed input so
+ * callers get a deterministic error instead of writing corrupt JSONB.
+ */
+export function validateDraftConfig(config: unknown): CustomizationConfig {
+    if (!isPlainObject(config)) {
+        throw new Error('Invalid customization config: expected an object');
+    }
+
+    const { branding, features, stellar } = config;
+
+    if (!isPlainObject(branding)) {
+        throw new Error('Invalid customization config: missing branding');
+    }
+    if (!isPlainObject(features)) {
+        throw new Error('Invalid customization config: missing features');
+    }
+    if (!isPlainObject(stellar)) {
+        throw new Error('Invalid customization config: missing stellar');
+    }
+
+    if (typeof branding.appName !== 'string') {
+        throw new Error('Invalid customization config: branding.appName must be a string');
+    }
+    if (
+        typeof branding.primaryColor !== 'string' ||
+        !HEX_COLOR_RE.test(branding.primaryColor.trim())
+    ) {
+        throw new Error('Invalid customization config: branding.primaryColor must be a hex color');
+    }
+    if (
+        typeof branding.secondaryColor !== 'string' ||
+        !HEX_COLOR_RE.test(branding.secondaryColor.trim())
+    ) {
+        throw new Error('Invalid customization config: branding.secondaryColor must be a hex color');
+    }
+    if (typeof branding.fontFamily !== 'string') {
+        throw new Error('Invalid customization config: branding.fontFamily must be a string');
+    }
+
+    for (const key of FEATURE_KEYS) {
+        if (typeof features[key] !== 'boolean') {
+            throw new Error(`Invalid customization config: features.${key} must be a boolean`);
+        }
+    }
+
+    if (typeof stellar.network !== 'string' || !STELLAR_NETWORKS.has(stellar.network)) {
+        throw new Error('Invalid customization config: stellar.network is not supported');
+    }
+    if (typeof stellar.horizonUrl !== 'string' || stellar.horizonUrl.trim().length === 0) {
+        throw new Error('Invalid customization config: stellar.horizonUrl must be a non-empty string');
+    }
+
+    return normalizeDraftConfig(config);
+}
+
+/**
  * Map a Supabase/PostgREST error to a safe, user-facing message without
  * leaking internal provider payloads or credentials.
  */
@@ -153,6 +215,7 @@ export class CustomizationDraftService {
         templateId: string,
         config: CustomizationConfig
     ): Promise<CustomizationDraft> {
+        const normalizedConfig = validateDraftConfig(config);
         const supabase = createClient();
 
         // Verify the template exists and is active
@@ -173,7 +236,7 @@ export class CustomizationDraftService {
                 {
                     user_id: userId,
                     template_id: templateId,
-                    customization_config: config as any,
+                    customization_config: normalizedConfig as any,
                     updated_at: new Date().toISOString(),
                 },
                 { onConflict: 'user_id,template_id' }
