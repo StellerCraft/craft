@@ -1,6 +1,6 @@
 openapi: 3.0.3
 info:
-  title: Craft API
+  title: Backend API
   version: 1.0.0
   description: |
     API for the Craft application.
@@ -37,6 +37,9 @@ info:
     if the cache backend is unavailable or times out, the update still succeeds
     and the stale entry is evicted on the next read. Failed or rejected updates
     (e.g. `401`, `403`, `422`) never invalidate the cache.
+
+    Backend API contract. Stripe billing portal sessions are short-lived and
+    expire; clients must handle expiry by requesting a fresh portal session.
 servers:
   - url: /api
     description: API base path
@@ -128,122 +131,96 @@ paths:
                 $ref: '#/components/schemas/Error'
   /cron/cleanup:
     post:
-      summary: Run scheduled cleanup
+      summary: Create a Stripe billing portal session
       description: |
-        Cron-only endpoint. Requires a Bearer token in the `Authorization`
-        header whose value matches the server's `CRON_SECRET` environment
-        variable. Authentication is enforced by `withCronAuth`; requests with a
-        missing or invalid token are rejected with `401`.
-      operationId: cronCleanup
-      tags:
-        - Cron
+        Creates a short-lived Stripe billing portal session for the authenticated
+        user. The returned `expiresAt` is the session expiry timestamp (ISO 8601).
+        If the session has expired, clients should request a new session rather
+        than reusing the previous `url`.
+      operationId: createBillingPortalSession
       security:
-        - cronBearer: []
-      responses:
-        '200':
-          description: Cleanup completed successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '401':
-          description: |
-            Unauthorized - the `Authorization` header is missing, malformed, or
-            does not match `CRON_SECRET`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-              example:
-                error: 'Unauthorized: invalid or missing cron signature'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /cron/notifications:
-    post:
-      summary: Dispatch scheduled notifications
-      description: |
-        Cron-only endpoint. Requires a Bearer token in the `Authorization`
-        header whose value matches the server's `CRON_SECRET` environment
-        variable. Authentication is enforced by `withCronAuth`; requests with a
-        missing or invalid token are rejected with `401`.
-      operationId: cronNotifications
-      tags:
-        - Cron
-      security:
-        - cronBearer: []
-      responses:
-        '200':
-          description: Notifications dispatched successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '401':
-          description: |
-            Unauthorized - the `Authorization` header is missing, malformed, or
-            does not match `CRON_SECRET`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-              example:
-                error: 'Unauthorized: invalid or missing cron signature'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /branding/upload:
-    post:
-      summary: Upload a branding asset
-      description: |
-        Uploads a branding asset (logo, favicon, etc.). The request body is
-        limited to 2 MB (`MAX_BRANDING_UPLOAD_BYTES`), enforced server-side.
-        Accepted file types: `image/png`, `image/jpeg`, `image/svg+xml`, `image/webp`.
-      operationId: uploadBrandingAsset
-      tags:
-        - Branding
+        - bearerAuth: []
       requestBody:
-        required: true
+        required: false
         content:
-          multipart/form-data:
+          application/json:
             schema:
               type: object
-              required:
-                - file
               properties:
-                file:
+                returnUrl:
                   type: string
-                  format: binary
-                  description: Branding asset, max 2 MB. Accepted types - image/png, image/jpeg, image/svg+xml, image/webp.
+                  format: uri
+                  description: Optional URL to return to after leaving the portal.
       responses:
         '200':
-          description: Asset uploaded successfully
+          description: Billing portal session created.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/BillingPortalSession'
+        '400':
+          description: Malformed request (e.g. invalid returnUrl).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
-          description: Unauthorized
+          description: Unauthorized.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
-        '413':
-          description: Payload too large - the upload exceeds the 2 MB branding limit (MAX_BRANDING_UPLOAD_BYTES).
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden - caller is not permitted to access billing portal.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
-        '422':
-          description: Unprocessable entity - unsupported file type or invalid upload payload.
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: |
+            Conflict - the existing portal session has expired and cannot be
+            reused. Request a new session.
           content:
             application/json:
-              sch
-
-/* … truncated 2466 chars — edit only what you need near the top … */
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: Upstream Stripe request timed out. Safe to retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    BillingPortalSession:
+      type: object
+      required:
+        - url
+        - expiresAt
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Stripe-hosted billing portal URL.
+        expiresAt:
+          type: string
+          format: date-time
+          description: |
+            ISO 8601 timestamp at which the portal session expires. Clients must
+            not reuse the session after this time and should request a new one.
+    ErrorResponse:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          description: Machine-readable error code.
+        message:
+          type: string
+          description: Human-readable error message (no secrets or provider payloads).

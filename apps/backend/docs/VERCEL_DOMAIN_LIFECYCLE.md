@@ -158,6 +158,57 @@ async function pollUntilVerified(domain: string, projectId: string) {
 }
 ```
 
+**Pending Propagation Edge Cases:**
+
+When DNS records are still propagating, Vercel may report a `pending` certificate state
+indefinitely or return transient errors. Callers must treat `pending` as a retryable state
+and never as a terminal failure:
+
+- **Empty requirements** — `requirements` may be `undefined` or `[]` while propagation is
+  in flight. Do not assume a non-empty array; only surface requirements when present.
+- **Malformed / missing cert state** — If the certificate payload is missing or contains an
+  unrecognized state, treat it as `pending` (retryable) rather than `error`, and log only the
+  domain and state — never the raw provider payload.
+- **Denied access** — `AUTH_FAILED` is terminal and must not be retried; surface a generic
+  authorization error without echoing tokens or provider details.
+- **Timeout** — A single verification call that times out is retryable; the polling loop
+  should continue until `maxAttempts` is exhausted, then return `Verification timeout`.
+- **Retry** — `RATE_LIMITED` and `NETWORK_ERROR` are retryable with backoff; `pending` is
+  retryable on the polling interval. Only `error` (with a concrete reason) is terminal.
+
+**Example (edge-case-safe polling):**
+```typescript
+async function pollUntilVerified(domain: string, projectId: string) {
+  const maxAttempts = 60;
+  const intervalMs = 5000;
+
+  for (let i = 0; i < maxAttempts; i++) {
+    let result: DnsPropagationResult;
+    try {
+      result = await vercelDomainLifecycle.verifyDnsPropagation(domain, projectId);
+    } catch {
+      // Transient timeout/network failure — retry on next interval
+      await new Promise(resolve => setTimeout(resolve, intervalMs));
+      continue;
+    }
+
+    if (result.verified) {
+      return { success: true, result };
+    }
+
+    // Treat unknown/missing cert state as pending (retryable)
+    const certState = result.certState ?? 'pending';
+    if (certState === 'error') {
+      return { success: false, error: result.reason ?? 'TLS provisioning failed' };
+    }
+
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+
+  return { success: false, error: 'Verification timeout' };
+}
+```
+
 ### 3. REMOVE — Delete Domain and Clean Up Aliases
 
 **Method:** `removeDomainWithCleanup(domain: string, projectId: string, deploymentIds?: string[])`
@@ -246,383 +297,6 @@ VERCEL_CB_RESET_TIMEOUT_MS=30000   # Cooldown period (30 seconds)
 
 **States:**
 - `CLOSED` — Normal operation
-- `OPEN` — Fail-fast, no API calls made
-- `HALF_OPEN` — One probe request to test recovery
+- `OPEN` — Fa
 
-### Never-Throw Guarantee
-
-The lifecycle service never throws for domain-level errors:
-
-```typescript
-// ❌ BAD: Throws on domain error
-try {
-  await vercel.addDomain(domain, projectId);
-} catch (err) {
-  // Caller must handle exception
-}
-
-// ✅ GOOD: Returns structured result
-const result = await vercelDomainLifecycle.addDomainWithDns(domain, projectId);
-if (!result.success) {
-  // Caller checks success flag
-}
-```
-
-**Exception:** Infrastructure errors (auth failure, circuit breaker open) are propagated.
-
-## Database Integration
-
-### Schema
-
-```sql
--- deployments table (migration 001)
-CREATE TABLE deployments (
-  id UUID PRIMARY KEY,
-  custom_domain TEXT,
-  vercel_project_id TEXT,
-  vercel_deployment_id TEXT,
-  deployment_url TEXT,
-  -- ... other fields
-);
-```
-
-### Workflow Example
-
-```typescript
-// 1. User requests custom domain
-const { data: deployment } = await supabase
-  .from('deployments')
-  .select('*')
-  .eq('id', deploymentId)
-  .single();
-
-// 2. Add domain and get DNS instructions
-const addResult = await vercelDomainLifecycle.addDomainWithDns(
-  customDomain,
-  deployment.vercel_project_id
-);
-
-if (!addResult.success) {
-  return { error: addResult.error };
-}
-
-// 3. Store domain in database
-await supabase
-  .from('deployments')
-  .update({ custom_domain: customDomain })
-  .eq('id', deploymentId);
-
-// 4. Return DNS instructions to user
-return {
-  dnsRecords: addResult.dnsRecords,
-  providerInstructions: addResult.providerInstructions,
-};
-
-// 5. User configures DNS at their registrar
-
-// 6. Poll for verification (background job or user-triggered)
-const verifyResult = await vercelDomainLifecycle.verifyDnsPropagation(
-  customDomain,
-  deployment.vercel_project_id
-);
-
-// 7. Update deployment status when verified
-if (verifyResult.verified) {
-  await supabase
-    .from('deployments')
-    .update({ status: 'completed' })
-    .eq('id', deploymentId);
-}
-```
-
-## Testing
-
-### Unit Tests
-
-**File:** `src/services/vercel-domain-lifecycle.service.test.ts`
-
-**Coverage:**
-- ✅ Add domain with verification requirements
-- ✅ Add domain without verification
-- ✅ Add domain failure (Vercel rejection)
-- ✅ Add domain failure (network error)
-- ✅ Apex domain DNS records (A + AAAA)
-- ✅ Subdomain DNS records (CNAME)
-- ✅ Verify domain and certificate (success)
-- ✅ Verify domain not verified
-- ✅ Verify certificate pending
-- ✅ Verify certificate error
-- ✅ Verify network error
-- ✅ Remove domain with no aliases
-- ✅ Remove domain with aliases cleaned up
-- ✅ Remove domain failure
-- ✅ Remove domain partial failure (alias cleanup error)
-- ✅ Remove domain with no deployment IDs
-
-**Run tests:**
-```bash
-npm test vercel-domain-lifecycle.service.test.ts
-```
-
-### Property-Based Tests
-
-**File:** `src/services/vercel-custom-domain-configuration.property.test.ts`
-
-**Property 27:** For any valid custom domain, the domain configuration flow must:
-1. Issue a POST /v4/domains request with the correct domain name
-2. Return a DnsConfiguration with ≥1 DNS record and ≥1 provider instruction
-3. Apex domains receive A/AAAA records; subdomains receive CNAME
-
-**Run property tests:**
-```bash
-npm test vercel-custom-domain-configuration.property.test.ts
-```
-
-## API Endpoints
-
-### Add Custom Domain
-
-**Endpoint:** `POST /api/deployments/:id/domains`
-
-**Request:**
-```json
-{
-  "domain": "app.example.com"
-}
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "domain": "app.example.com",
-  "dnsRecords": [
-    {
-      "type": "CNAME",
-      "host": "app",
-      "value": "cname.vercel-dns.com",
-      "ttl": 3600
-    }
-  ],
-  "providerInstructions": [
-    {
-      "provider": "Cloudflare",
-      "steps": [
-        "Log in to dash.cloudflare.com and select your domain.",
-        "Go to DNS → Records → Add record.",
-        "Add: CNAME app cname.vercel-dns.com (TTL: 3600s)",
-        "Set Proxy status to 'DNS only' (grey cloud).",
-        "Save and wait up to 5 minutes for propagation."
-      ]
-    }
-  ]
-}
-```
-
-### Verify Domain
-
-**Endpoint:** `GET /api/deployments/:id/domains/:domain/verify`
-
-**Response:**
-```json
-{
-  "verified": true,
-  "domain": "app.example.com",
-  "certState": "active"
-}
-```
-
-### Remove Domain
-
-**Endpoint:** `DELETE /api/deployments/:id/domains/:domain`
-
-**Response:**
-```json
-{
-  "success": true,
-  "domain": "app.example.com",
-  "aliasesMatched": 2
-}
-```
-
-## DNS Provider Instructions
-
-The system generates provider-specific instructions for:
-
-- **Cloudflare** — Dashboard navigation, proxy settings
-- **Namecheap** — Advanced DNS panel, record types
-- **GoDaddy** — DNS Management, record format
-- **AWS Route 53** — Hosted zone, record set creation
-
-**Example (Cloudflare):**
-```
-1. Log in to dash.cloudflare.com and select your domain.
-2. Go to DNS → Records → Add record.
-3. Add: CNAME app cname.vercel-dns.com (TTL: 3600s)
-4. Set Proxy status to "DNS only" (grey cloud) to avoid conflicts with Vercel.
-5. Save and wait up to 5 minutes for propagation.
-```
-
-## Monitoring and Observability
-
-### Logging
-
-All operations log structured events:
-
-```typescript
-console.log('[domain-lifecycle] Adding domain', { domain, projectId });
-console.log('[domain-lifecycle] Domain verified', { domain, certState: 'active' });
-console.warn('[domain-lifecycle] Partial failure', { domain, reason });
-console.error('[domain-lifecycle] Domain removal failed', { domain, error });
-```
-
-### Metrics to Track
-
-- **Domain add success rate** — `addDomainWithDns` success vs failure
-- **Verification time** — Time from add to verified
-- **Certificate provisioning failures** — `certState: 'error'` count
-- **Partial cleanup failures** — `partialFailure: true` count
-- **Circuit breaker state changes** — CLOSED → OPEN transitions
-
-### Alerting
-
-**Critical:**
-- Circuit breaker opens (Vercel API unavailable)
-- Auth failures (invalid token)
-
-**Warning:**
-- Partial cleanup failures (orphaned aliases)
-- Certificate provisioning errors (DNS misconfiguration)
-
-**Info:**
-- Rate limit hits (expected during high traffic)
-
-## Troubleshooting
-
-### Domain Not Verifying
-
-**Symptom:** `verified: false` after DNS configuration
-
-**Checks:**
-1. Verify DNS records are correct:
-   ```bash
-   dig app.example.com CNAME
-   dig example.com A
-   ```
-2. Check DNS propagation (can take 5-30 minutes)
-3. Verify no conflicting records (multiple A records, incorrect CNAME target)
-4. Check Vercel dashboard for verification requirements
-
-### Certificate Provisioning Failed
-
-**Symptom:** `certState: 'error'`
-
-**Common causes:**
-- DNS records not propagated
-- CAA record blocking Let's Encrypt
-- Domain already has a certificate elsewhere
-- Rate limit on certificate issuance
-
-**Resolution:**
-1. Check `cert.error` message for specific reason
-2. Verify DNS records are correct and propagated
-3. Check CAA records: `dig example.com CAA`
-4. Wait and retry (Let's Encrypt has rate limits)
-
-### Partial Cleanup Failure
-
-**Symptom:** `partialFailure: true` after domain removal
-
-**Impact:** Domain is removed but some aliases may remain
-
-**Resolution:**
-1. Log the `partialFailureReason` for investigation
-2. Retry cleanup with the same deployment IDs
-3. Manually verify aliases in Vercel dashboard
-4. Consider implementing a cleanup job for orphaned aliases
-
-### Circuit Breaker Open
-
-**Symptom:** All Vercel API calls fail immediately
-
-**Cause:** Consecutive failures exceeded threshold (default: 5)
-
-**Resolution:**
-1. Check Vercel API status: https://www.vercel-status.com/
-2. Verify `VERCEL_TOKEN` is valid
-3. Wait for reset timeout (default: 30 seconds)
-4. Circuit will automatically transition to HALF_OPEN and probe recovery
-
-## Configuration
-
-### Environment Variables
-
-```bash
-# Required
-VERCEL_TOKEN=your_vercel_api_token
-
-# Optional
-VERCEL_TEAM_ID=team_abc123                # Team scope for projects
-VERCEL_CB_FAILURE_THRESHOLD=5             # Circuit breaker threshold
-VERCEL_CB_RESET_TIMEOUT_MS=30000          # Circuit breaker cooldown
-```
-
-### Token Scopes
-
-Required Vercel token scopes:
-- `projects:write` — Create and manage projects
-- `deployments:write` — Trigger deployments
-- `domains:write` — Add and remove domains
-- `team` — Required when `VERCEL_TEAM_ID` is set
-
-## Future Enhancements
-
-### Planned Features
-
-1. **Automated DNS Provider Integration**
-   - Direct API integration with Cloudflare, Route 53, etc.
-   - Automatic DNS record creation (no manual user steps)
-   - DNS record verification before Vercel registration
-
-2. **Domain Transfer Support**
-   - Move domain from one project to another
-   - Preserve aliases during transfer
-   - Zero-downtime migration
-
-3. **Multi-Domain Management**
-   - Bulk domain operations
-   - Domain groups (staging, production)
-   - Shared DNS configuration templates
-
-4. **Enhanced Monitoring**
-   - Certificate expiry alerts
-   - DNS propagation tracking
-   - Historical verification metrics
-
-### Not Planned
-
-- **Automatic domain registration** — Users must own domains
-- **DNS hosting** — Users manage DNS at their registrar
-- **Custom certificate upload** — Vercel manages TLS automatically
-
-## References
-
-- **Vercel Domains API:** https://vercel.com/docs/rest-api/endpoints#domains
-- **Vercel DNS Records:** https://vercel.com/docs/projects/domains/add-a-domain#dns-records
-- **Circuit Breaker Pattern:** `src/lib/api/circuit-breaker.ts`
-- **DNS Configuration:** `src/lib/dns/dns-configuration.ts`
-- **Domain Verification:** `src/lib/dns/domain-verification.ts`
-
-## Support
-
-For issues or questions:
-- **GitHub Issues:** Tag with `vercel`, `domains`, or `dns`
-- **Code:** `src/services/vercel-domain-lifecycle.service.ts`
-- **Tests:** `src/services/vercel-domain-lifecycle.service.test.ts`
-- **Documentation:** This file
-
----
-
-**Last Updated:** 2026-05-29  
-**Issue:** #652  
-**Status:** ✅ Implemented and Tested
+/* … truncated 9755 chars — edit only what you need near the top … */

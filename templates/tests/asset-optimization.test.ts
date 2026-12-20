@@ -20,6 +20,7 @@ const TEMPLATE_NAMES = ['stellar-dex', 'soroban-defi', 'payment-gateway', 'asset
 
 // Acceptable production thresholds
 const MAX_IMAGE_SIZE_KB = 200;
+const MAX_IMAGE_SIZE_BYTES = MAX_IMAGE_SIZE_KB * 1024;
 const MAX_CSS_SIZE_KB = 50;
 const MAX_JS_CHUNK_SIZE_KB = 500;
 const MIN_COMPRESSION_RATIO = 0.6; // compressed must be ≤ 60 % of original
@@ -96,6 +97,10 @@ vi.mock('@/services/cache.service', () => ({
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+function isWithinImageBudget(sizeBytes: number): boolean {
+  return Number.isFinite(sizeBytes) && sizeBytes >= 0 && sizeBytes <= MAX_IMAGE_SIZE_BYTES;
+}
+
 function makeOptimizationResult(overrides: Partial<AssetOptimizationResult> = {}): AssetOptimizationResult {
   return {
     originalSize: 1000,
@@ -130,7 +135,21 @@ describe('Template Asset Optimization — image optimization', () => {
     const output = await imageOptimizer.optimize({ path: 'hero.png', format: 'webp' });
 
     expect(output.optimizedSize).toBeLessThan(output.originalSize);
-    expect(output.optimizedSize / 1024).toBeLessThan(MAX_IMAGE_SIZE_KB);
+    expect(isWithinImageBudget(output.optimizedSize)).toBe(true);
+  });
+
+  it('accepts an image exactly at the 200 KB budget boundary', () => {
+    expect(isWithinImageBudget(MAX_IMAGE_SIZE_BYTES)).toBe(true);
+  });
+
+  it('rejects images one byte over the budget', () => {
+    expect(isWithinImageBudget(MAX_IMAGE_SIZE_BYTES + 1)).toBe(false);
+  });
+
+  it('rejects invalid image sizes instead of treating them as within budget', () => {
+    expect(isWithinImageBudget(-1)).toBe(false);
+    expect(isWithinImageBudget(Number.NaN)).toBe(false);
+    expect(isWithinImageBudget(Number.POSITIVE_INFINITY)).toBe(false);
   });
 
   it('converts images to WebP format for better compression', async () => {

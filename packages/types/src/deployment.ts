@@ -167,3 +167,37 @@ export interface PaginatedLogsResponse {
         hasNextPage: boolean;
     };
 }
+
+// ── Deployment status / polling error handling ────────────────────────────────
+
+/**
+ * Normalized error codes surfaced by deployment status and detail polling
+ * endpoints. Used by the dashboard and detail views to render consistent,
+ * deterministic error states without leaking provider payloads.
+ */
+export type DeploymentStatusErrorCode =
+    | 'NOT_FOUND'
+    | 'DENIED'
+    | 'TIMEOUT'
+    | 'RATE_LIMITED'
+    | 'MALFORMED_RESPONSE'
+    | 'NETWORK_ERROR'
+    | 'UNKNOWN';
+
+export interface DeploymentStatusError {
+    code: DeploymentStatusErrorCode;
+    /** Safe, user-facing message (never contains secrets or provider payloads). */
+    message: string;
+    /** Milliseconds to wait before retrying (populated for RATE_LIMITED/TIMEOUT). */
+    retryAfterMs?: number;
+    /** Whether the caller may safely retry the request. */
+    retryable: boolean;
+}
+
+/**
+ * Normalized result returned by deployment status and detail polling helpers.
+ * Discriminated on `ok` so callers must handle both success and error states.
+ */
+export type DeploymentStatusResult<T = Deployment> =
+    | { ok: true; data: T }
+    | { ok: false; error: DeploymentStatusError };
