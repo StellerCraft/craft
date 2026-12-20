@@ -339,3 +339,62 @@ describe('Template dependency validation — dependency resolution', () => {
     }
   });
 });
+
+// Dependency upgrade safety regression matrix (#1651): simulated bumps must
+// be screened for semver validity, known advisories, and peer compatibility.
+describe('Template dependency upgrade safety report', () => {
+  const base = PACKAGES['stellar-dex'];
+
+  function inspectUpgrade(pkg: string, nextRange: string, peerDeclarations: PeerDeclaration[] = DECLARED_PEER_RANGES) {
+    const fixture: PackageJson = {
+      ...base,
+      dependencies: { ...base.dependencies, [pkg]: nextRange },
+    };
+    const parsedVersion = pinnedVersion(nextRange);
+    const advisory = KNOWN_VULNERABILITIES.find(({ pkg: affected, vulnerableRange }) =>
+      affected === pkg && parsedVersion !== null && satisfies(parsedVersion, vulnerableRange),
+    );
+    return {
+      validRange: validRange(nextRange) !== null,
+      advisory,
+      peerViolations: findPeerViolations(fixture, peerDeclarations),
+    };
+  }
+
+  it('accepts a patched upgrade that remains inside declared peer ranges', () => {
+    const report = inspectUpgrade('next', '^14.2.0');
+    expect(report.validRange).toBe(true);
+    expect(report.advisory).toBeUndefined();
+    expect(report.peerViolations).toEqual([]);
+  });
+
+  it('flags an upgrade that resolves inside a known vulnerable range', () => {
+    const report = inspectUpgrade('next', '^14.0.4');
+    expect(report.advisory?.cve).toBe('CVE-2024-34351');
+  });
+
+  it('flags malformed version ranges without attempting advisory resolution', () => {
+    const report = inspectUpgrade('next', 'latest');
+    expect(report.validRange).toBe(false);
+    expect(report.advisory).toBeUndefined();
+  });
+
+  it('flags peer incompatibility introduced by a major upgrade', () => {
+    const report = inspectUpgrade('next', '^15.0.0');
+    expect(report.peerViolations.some((violation) => violation.includes('next@15.0.0'))).toBe(true);
+  });
+
+  it('reports an empty dependency name as absent instead of producing a false-safe result', () => {
+    const report = inspectUpgrade('', '^1.0.0');
+    expect(report.validRange).toBe(true);
+    expect(report.advisory).toBeUndefined();
+    expect(report.peerViolations).toEqual([]);
+    expect(allDeps({ name: 'empty-name', version: '1.0.0', dependencies: { '': '^1.0.0' } })['']).toBe('^1.0.0');
+  });
+
+  it('treats a stable retry of the same candidate as deterministic', () => {
+    const first = inspectUpgrade('next', '^14.2.0');
+    const retry = inspectUpgrade('next', '^14.2.0');
+    expect(retry).toEqual(first);
+  });
+});

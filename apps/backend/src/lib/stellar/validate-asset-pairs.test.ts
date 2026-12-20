@@ -113,6 +113,14 @@ describe('validateAssetPairs', () => {
         expect(errors[0].field).toContain('stellar.assetPairs[0].base.issuer');
     });
 
+    it('returns ASSET_NATIVE_INVALID_CODE when native asset code is not XLM', () => {
+        const pair = { base: { type: 'native', code: 'FOO', issuer: '' }, counter: usdc };
+        const errors = validateAssetPairs([pair]);
+        expect(errors).toHaveLength(1);
+        expect(errors[0].code).toBe('ASSET_NATIVE_INVALID_CODE');
+        expect(errors[0].field).toBe('stellar.assetPairs[0].base.code');
+    });
+
     // ── Asset code length constraints ──────────────────────────────────────────
 
     it('accepts credit_alphanum4 with a 4-char code', () => {

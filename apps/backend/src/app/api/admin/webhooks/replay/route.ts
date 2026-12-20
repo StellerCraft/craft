@@ -4,6 +4,27 @@ import { webhookDeliveryService } from '@/services/webhook-delivery.service';
 import { githubDeliveryFetcherService } from '@/services/github-delivery-fetcher.service';
 import { withGitHubWebhookAuth } from '@/lib/github/github-webhook';
 
+const DEFAULT_REPLAY_LIMIT = 50;
+const MAX_REPLAY_LIMIT = 100;
+
+/**
+ * Parses and clamps a replay limit value.
+ * Returns null when the provided value is malformed (non-numeric, negative, or non-integer).
+ */
+function parseReplayLimit(raw: unknown): number | null {
+    if (raw === undefined || raw === null || raw === '') {
+        return DEFAULT_REPLAY_LIMIT;
+    }
+
+    const value = typeof raw === 'string' ? Number(raw) : raw;
+
+    if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 1) {
+        return null;
+    }
+
+    return Math.min(value, MAX_REPLAY_LIMIT);
+}
+
 /**
  * GET /api/admin/webhooks/replay
  *
@@ -11,6 +32,7 @@ import { withGitHubWebhookAuth } from '@/lib/github/github-webhook';
  *
  * Query parameters:
  *   - type: 'failed' | 'missed' | 'all' (default: 'all')
+ *   - limit: number (optional, default 50, max 100)
  *
  * Returns:
  *   - deliveries: Array of deliveries that can be replayed
@@ -108,6 +130,7 @@ async function replayOne(
  *   - deliveryId: string (optional) - Specific delivery ID to replay
  *   - replayAll: boolean (optional) - Replay all failed/missed deliveries
  *   - hookId: number (required for missed deliveries) - GitHub webhook ID
+ *   - limit: number (optional, default 50, max 100) - Max deliveries to replay in bulk mode
  *
  * Returns:
  *   - success: boolean
@@ -119,7 +142,23 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
     const log = createLogger({ correlationId, service: 'webhook-replay-admin' });
 
     try {
-        const body = await req.json();
+        let body: any;
+        try {
+            body = await req.json();
+        } catch {
+            return NextResponse.json(
+                { error: 'Invalid JSON body' },
+                { status: 400 }
+            );
+        }
+
+        if (!body || typeof body !== 'object') {
+            return NextResponse.json(
+                { error: 'Invalid request body' },
+                { status: 400 }
+            );
+        }
+
         const { deliveryId, replayAll, hookId } = body;
 
         log.info('Webhook replay requested', { deliveryId, replayAll, hookId });
@@ -135,6 +174,13 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
         if (deliveryId && replayAll) {
             return NextResponse.json(
                 { error: 'Cannot specify both deliveryId and replayAll' },
+                { status: 400 }
+            );
+        }
+
+        if (deliveryId !== undefined && (typeof deliveryId !== 'string' || deliveryId.trim() === '')) {
+            return NextResponse.json(
+                { error: 'deliveryId must be a non-empty string' },
                 { status: 400 }
             );
         }
@@ -161,6 +207,14 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
 
         // Replay all failed/missed deliveries
         if (replayAll) {
+            const limit = parseReplayLimit(body.limit);
+            if (limit === null) {
+                return NextResponse.json(
+                    { error: `limit must be a positive integer (max ${MAX_REPLAY_LIMIT})` },
+                    { status: 400 }
+                );
+            }
+
             const deliveriesResult = await webhookDeliveryService.getDeliveriesForReplay();
 
             if (!deliveriesResult.success) {
@@ -173,7 +227,8 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
                 );
             }
 
-            const deliveries = deliveriesResult.deliveries || [];
+            const allDeliveries = deliveriesResult.deliveries || [];
+            const deliveries = allDeliveries.slice(0, limit);
             const errors: Array<{ deliveryId: string; error: string }> = [];
             let replayedCount = 0;
 
@@ -211,6 +266,8 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
 
             log.info('Bulk replay completed', {
                 total: deliveries.length,
+                available: allDeliveries.length,
+                limit,
                 replayed: replayedCount,
                 errors: errors.length,
             });
@@ -219,6 +276,8 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
                 success: true,
                 replayed: replayedCount,
                 total: deliveries.length,
+                available: allDeliveries.length,
+                limit,
                 errors: errors.length > 0 ? errors : undefined,
             });
             res.headers.set(CORRELATION_ID_HEADER, correlationId);
@@ -228,63 +287,6 @@ export const POST = withGitHubWebhookAuth(async (req: NextRequest) => {
         return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
     } catch (error: any) {
         log.error('Unexpected error during webhook replay', error);
-        return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
-    }
-});
-
-/**
- * PUT /api/admin/webhooks/detect-missed
- *
- * Detects missed webhook deliveries by comparing GitHub's delivery log
- * against our database records.
- *
- * Request body:
- *   - hookId: number (required) - GitHub webhook ID
- *   - lookbackHours: number (optional) - How many hours back to check (default: 24)
- *
- * Returns:
- *   - success: boolean
- *   - missedCount: number - Count of missed deliveries detected
- */
-export const PUT = withGitHubWebhookAuth(async (req: NextRequest) => {
-    const correlationId = resolveCorrelationId(req);
-    const log = createLogger({ correlationId, service: 'webhook-missed-detection' });
-
-    try {
-        const body = await req.json();
-        const { hookId, lookbackHours = 24 } = body;
-
-        if (!hookId) {
-            return NextResponse.json({ error: 'hookId is required' }, { status: 400 });
-        }
-
-        log.info('Detecting missed deliveries', { hookId, lookbackHours });
-
-        const result = await githubDeliveryFetcherService.detectMissedDeliveries(
-            hookId,
-            lookbackHours
-        );
-
-        if (!result.success) {
-            log.error('Failed to detect missed deliveries', undefined, {
-                error: result.error,
-            });
-            return NextResponse.json(
-                { error: result.error || 'Failed to detect missed deliveries' },
-                { status: 500 }
-            );
-        }
-
-        log.info('Missed deliveries detected', { missedCount: result.missedCount });
-
-        const res = NextResponse.json({
-            success: true,
-            missedCount: result.missedCount || 0,
-        });
-        res.headers.set(CORRELATION_ID_HEADER, correlationId);
-        return res;
-    } catch (error: any) {
-        log.error('Unexpected error detecting missed deliveries', error);
         return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
     }
 });

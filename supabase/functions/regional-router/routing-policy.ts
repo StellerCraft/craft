@@ -20,6 +20,9 @@ export function orderHealthyEndpoints(
     throw new NoHealthyRegionsError();
   }
 
+  // Ordering is total and independent of input order: health, then detected
+  // region, then lower priority value, then region name. Without the final
+  // tie-breakers, equal endpoints would keep whatever order the caller supplied.
   return [...endpoints].sort((a, b) => {
     const aHealthy = healthStatus.get(a.region) ?? false;
     const bHealthy = healthStatus.get(b.region) ?? false;
@@ -27,6 +30,10 @@ export function orderHealthyEndpoints(
 
     const aMatches = a.region === detectedRegion ? 1 : 0;
     const bMatches = b.region === detectedRegion ? 1 : 0;
-    return bMatches - aMatches;
+    if (aMatches !== bMatches) return bMatches - aMatches;
+
+    if (a.priority !== b.priority) return a.priority - b.priority;
+
+    return a.region < b.region ? -1 : a.region > b.region ? 1 : 0;
   });
 }

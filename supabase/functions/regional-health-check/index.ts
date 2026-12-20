@@ -10,6 +10,7 @@ import { serve } from 'https://deno.land/std@0.208.0/http/server.ts';
 import { SUPPORTED_REGIONS, getRegionalEndpointConfig } from '../_shared/regions.ts';
 import { deriveRegionHealthState, type RegionHealthState } from '../_shared/health-status.ts';
 import { getRegionalSupabaseClient } from '../regional-auth/auth-utils.ts';
+import { probeAuth, probeDatabase } from './probes.ts';
 
 interface RegionHealthStatus {
   region: string;
@@ -48,76 +49,41 @@ interface HealthCheckResponse {
 async function checkRegionHealth(region: string): Promise<RegionHealthStatus> {
   const startTime = Date.now();
 
-  try {
+  // Each probe is isolated (see probes.ts): a failure in one never skips the
+  // other, so a partial outage derives to 'degraded' instead of 'down'.
+
+  // ── Check 1: Database connectivity ──────────────────────────────────────
+  const dbHealthy = await probeDatabase(() => {
     const supabase = getRegionalSupabaseClient(region);
+    return supabase.from('profiles').select('count', { count: 'exact', head: true });
+  });
 
-    // ── Check 1: Database connectivity ──────────────────────────────────────
-    const { error: dbError } = await supabase
-      .from('profiles')
-      .select('count', { count: 'exact', head: true });
+  // ── Check 2: Auth service reachability (real network round-trip) ─────────
+  //
+  // Probes the unauthenticated /auth/v1/health endpoint. Only 2xx counts as
+  // healthy; network errors and timeouts are recorded as unhealthy.
+  //
+  // This replaces the previous `supabase.auth.getSession()` call which
+  // did no I/O and was therefore a no-op false-positive probe.
+  const authHealthy = await probeAuth(getRegionalEndpointConfig(region).supabaseUrl);
 
-    const dbHealthy = !dbError;
+  const responseTime = Date.now() - startTime;
+  const status = deriveRegionHealthState(dbHealthy, authHealthy, responseTime);
+  const healthy = status === 'healthy';
 
-    // ── Check 2: Auth service reachability (real network round-trip) ─────────
-    //
-    // We fetch the Supabase auth service's built-in /health endpoint.
-    // A 200 response means the auth service is reachable and operational.
-    // Any network error, timeout, or non-2xx status means the service is
-    // unreachable — we set authHealthy = false so the router fails over.
-    //
-    // This replaces the previous `supabase.auth.getSession()` call which
-    // did no I/O and was therefore a no-op false-positive probe.
-    let authHealthy = false;
-    try {
-      const regionConfig = getRegionalEndpointConfig(region);
-      // Supabase exposes an unauthenticated health endpoint at /auth/v1/health
-      const authHealthUrl = `${regionConfig.supabaseUrl}/auth/v1/health`;
-      const authResponse = await fetch(authHealthUrl, {
-        method: 'GET',
-        headers: { 'Content-Type': 'application/json' },
-        // 5-second timeout: a hung auth service should be considered unhealthy
-        signal: AbortSignal.timeout(5000),
-      });
-      authHealthy = authResponse.ok; // true only for 2xx status codes
-    } catch {
-      // Network error, DNS failure, or AbortError (timeout) → auth is down
-      authHealthy = false;
-    }
-
-    const responseTime = Date.now() - startTime;
-    const status = deriveRegionHealthState(dbHealthy, authHealthy, responseTime);
-    const healthy = status === 'healthy';
-
-    return {
-      region,
-      healthy,
-      status,
-      responseTime,
-      timestamp: new Date().toISOString(),
-      details: {
-        database: dbHealthy,
-        // authHealthy now reflects actual auth service reachability, not a
-        // local no-op getSession() call.
-        auth: authHealthy,
-        error: !healthy ? `DB: ${dbHealthy}, Auth: ${authHealthy}` : undefined,
-      },
-    };
-  } catch (error) {
-    const responseTime = Date.now() - startTime;
-
-    return {
-      region,
-      healthy: false,
-      status: 'down',
-      responseTime,
-      timestamp: new Date().toISOString(),
-      details: {
-        database: false,
-        auth: false,
-        error: String(error),
-      },
-    };
-  }
+  return {
+    region,
+    healthy,
+    status,
+    responseTime,
+    timestamp: new Date().toISOString(),
+    details: {
+      database: dbHealthy,
+      auth: authHealthy,
+      // Only boolean probe outcomes are exposed; raw provider errors are not.
+      error: !healthy ? `DB: ${dbHealthy}, Auth: ${authHealthy}` : undefined,
+    },
+  };
 }
 
 /**

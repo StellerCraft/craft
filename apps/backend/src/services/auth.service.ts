@@ -1,7 +1,96 @@
 import { createClient } from '@/lib/supabase/server';
 import type { User, AuthResult, ProfileUpdate } from '@craft/types';
 
+/** Maximum number of redirects allowed within a single redirect window. */
+const MAX_REDIRECTS_PER_WINDOW = 3;
+/** Length of the redirect window in milliseconds. */
+const REDIRECT_WINDOW_MS = 60_000;
+/** Default post-auth landing route. */
+const DEFAULT_REDIRECT_TARGET = '/app';
+/** Default post-reset landing route. */
+const DEFAULT_RESET_REDIRECT_TARGET = '/app/settings';
+/** Minimum acceptable password length for reset completion. */
+const MIN_PASSWORD_LENGTH = 8;
+
+export interface RedirectValidationResult {
+    allowed: boolean;
+    target: string;
+    reason?: 'empty' | 'malformed' | 'not_allowed' | 'loop_detected';
+}
+
+export interface ResetCompletionResult {
+    success: boolean;
+    error?: {
+        code: string;
+        message: string;
+    };
+}
+
 export class AuthService {
+    /** Tracks recent redirects per session key to bound redirect loops. */
+    private readonly redirectHistory = new Map<string, number[]>();
+
+    /**
+     * Validate a redirect/callback target against the allowlist and bound
+     * repeated redirects so session state and target routes cannot disagree
+     * into a loop. Never throws; returns a sanitized result.
+     */
+    validateRedirectTarget(
+        rawTarget: string | null | undefined,
+        sessionKey: string,
+        now: number = Date.now()
+    ): RedirectValidationResult {
+        if (rawTarget === null || rawTarget === undefined || rawTarget.trim() === '') {
+            return { allowed: true, target: DEFAULT_REDIRECT_TARGET };
+        }
+
+        const target = rawTarget.trim();
+
+        // Reject protocol-relative, absolute, or backslash-prefixed targets.
+        if (
+            !target.startsWith('/') ||
+            target.startsWith('//') ||
+            target.startsWith('/\\') ||
+            target.includes('\\') ||
+            /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)
+        ) {
+            return { allowed: false, target: DEFAULT_REDIRECT_TARGET, reason: 'malformed' };
+        }
+
+        // Reject control characters and encoded newlines.
+        if (/[\u0000-\u001F\u007F]/.test(target) || /%0[0-9a-fA-F]/.test(target)) {
+            return { allowed: false, target: DEFAULT_REDIRECT_TARGET, reason: 'malformed' };
+        }
+
+        // Normalize path for allowlist comparison (strip query/hash).
+        const pathOnly = target.split(/[?#]/)[0];
+        const allowedPrefixes = ['/app', '/auth/callback', '/login'];
+        const isAllowed = allowedPrefixes.some(
+            (prefix) => pathOnly === prefix || pathOnly.startsWith(`${prefix}/`)
+        );
+
+        if (!isAllowed) {
+            return { allowed: false, target: DEFAULT_REDIRECT_TARGET, reason: 'not_allowed' };
+        }
+
+        // Bound repeated redirects within the window.
+        const history = (this.redirectHistory.get(sessionKey) ?? []).filter(
+            (ts) => now - ts < REDIRECT_WINDOW_MS
+        );
+        if (history.length >= MAX_REDIRECTS_PER_WINDOW) {
+            this.redirectHistory.set(sessionKey, history);
+            return { allowed: false, target: DEFAULT_REDIRECT_TARGET, reason: 'loop_detected' };
+        }
+        history.push(now);
+        this.redirectHistory.set(sessionKey, history);
+
+        return { allowed: true, target };
+    }
+
+    /** Clear redirect history for a session key (e.g. after successful auth). */
+    clearRedirectHistory(sessionKey: string): void {
+        this.redirectHistory.delete(sessionKey);
+    }
     /**
      * Sign up a new user with email and password
      */
@@ -218,7 +307,7 @@ export class AuthService {
      */
     async resetPassword(email: string): Promise<void> {
         const supabase = createClient();
-        const redirectTo = `${process.env.NEXT_PUBLIC_APP_URL ?? 'http://localhost:3000'}/auth/callback?next=/app/settings`;
+        const redirectTo = `${process.env.NEXT_PUBLIC_APP_URL ?? 'http://localhost:3000'}/auth/callback?next=${DEFAULT_RESET_REDIRECT_TARGET}`;
 
         const { error } = await supabase.auth.resetPasswordForEmail(email, {
             redirectTo,
@@ -226,6 +315,103 @@ export class AuthService {
 
         if (error) {
             throw new Error(error.message);
+        }
+    }
+
+    /**
+     * Complete a password reset deterministically.
+     * Validates token/input state before mutation, makes retries idempotent,
+     * and returns sanitized errors that never include tokens, passwords, or PII.
+     */
+    async completePasswordReset(
+        token: string | null | undefined,
+        newPassword: string | null | undefined
+    ): Promise<ResetCompletionResult> {
+        // Validate token state before any mutation.
+        if (typeof token !== 'string' || token.trim() === '') {
+            return {
+                success: false,
+                error: {
+                    code: 'INVALID_TOKEN',
+                    message: 'The reset link is invalid or has expired. Please request a new one.',
+                },
+            };
+        }
+
+        // Validate password input state before any mutation.
+        if (typeof newPassword !== 'string' || newPassword.length === 0) {
+            return {
+                success: false,
+                error: {
+                    code: 'EMPTY_PASSWORD',
+                    message: 'Please enter a new password.',
+                },
+            };
+        }
+
+        if (newPassword.length < MIN_PASSWORD_LENGTH) {
+            return {
+                success: false,
+                error: {
+                    code: 'WEAK_PASSWORD',
+                    message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters long.`,
+                },
+            };
+        }
+
+        const supabase = createClient();
+
+        try {
+            // Verify the recovery session/token before mutating.
+            const { data: sessionData, error: sessionError } = await supabase.auth.verifyOtp({
+                token: token.trim(),
+                type: 'recovery',
+            });
+
+            if (sessionError || !sessionData?.user) {
+                return {
+                    success: false,
+                    error: {
+                        code: 'INVALID_TOKEN',
+                        message: 'The reset link is invalid or has expired. Please request a new one.',
+                    },
+                };
+            }
+
+            const { error: updateError } = await supabase.auth.updateUser({
+                password: newPassword,
+            });
+
+            if (updateError) {
+                // Idempotent retry: if the password was already updated, treat as success.
+                if (/same password/i.test(updateError.message)) {
+                    return { success: true };
+                }
+                return {
+                    success: false,
+                    error: {
+                        code: 'RESET_FAILED',
+                        message: 'Unable to complete the password reset. Please try again.',
+                    },
+                };
+            }
+
+            return { success: true };
+        } catch (err) {
+            // Sanitize: never surface tokens, passwords, or PII.
+            const isTimeout =
+                err instanceof Error &&
+                (/timeout/i.test(err.message) || /ETIMEDOUT/i.test(err.message));
+
+            return {
+                success: false,
+                error: {
+                    code: isTimeout ? 'TIMEOUT' : 'RESET_FAILED',
+                    message: isTimeout
+                        ? 'The request timed out. Please try again.'
+                        : 'Unable to complete the password reset. Please try again.',
+                },
+            };
         }
     }
 

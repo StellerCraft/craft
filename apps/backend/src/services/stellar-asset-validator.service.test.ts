@@ -45,6 +45,15 @@ describe('validateAssetIssuer', () => {
     it('rejects non-string', () => {
         expect(validateAssetIssuer(42).valid).toBe(false);
     });
+
+    it('rejects a G-address with a bad strkey checksum (shape-valid typo)', () => {
+        // A 56-char address encodes exactly 35 bytes, so changing the final char
+        // always alters the stored CRC-16 and must fail the checksum.
+        const typo = VALID_ISSUER.slice(0, -1) + (VALID_ISSUER.endsWith('Y') ? 'X' : 'Y');
+        const r = validateAssetIssuer(typo);
+        expect(r.valid).toBe(false);
+        expect(r.error?.code).toBe('ASSET_ISSUER_INVALID');
+    });
 });
 
 describe('StellarAssetValidator.checkExistence', () => {
@@ -83,6 +92,62 @@ describe('StellarAssetValidator.checkExistence', () => {
         const v = new StellarAssetValidator(mockFetch as any);
         const r = await v.checkExistence('USDC', VALID_ISSUER, HORIZON_URL);
         expect(r.exists).toBe(false);
+    });
+
+    it('returns exists: false with error when first record is partial (missing amount)', async () => {
+        const mockFetch = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({ _embedded: { records: [{}] } }),
+        });
+        const v = new StellarAssetValidator(mockFetch as any);
+        const r = await v.checkExistence('USDC', VALID_ISSUER, HORIZON_URL);
+        expect(r.exists).toBe(false);
+        expect(r.supply).toBeUndefined();
+        expect(r.error).toBe('Horizon returned a malformed asset record');
+    });
+
+    it('returns exists: false with error when first record is null', async () => {
+        const mockFetch = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({ _embedded: { records: [null] } }),
+        });
+        const v = new StellarAssetValidator(mockFetch as any);
+        const r = await v.checkExistence('USDC', VALID_ISSUER, HORIZON_URL);
+        expect(r.exists).toBe(false);
+        expect(r.error).toBe('Horizon returned a malformed asset record');
+    });
+
+    it('returns exists: false with error when amount is not a string', async () => {
+        const mockFetch = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({ _embedded: { records: [{ amount: 1000000 }] } }),
+        });
+        const v = new StellarAssetValidator(mockFetch as any);
+        const r = await v.checkExistence('USDC', VALID_ISSUER, HORIZON_URL);
+        expect(r.exists).toBe(false);
+        expect(r.error).toBe('Horizon returned a malformed asset record');
+    });
+
+    it('returns exists: false with error when records is not an array', async () => {
+        const mockFetch = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({ _embedded: { records: { amount: '1' } } }),
+        });
+        const v = new StellarAssetValidator(mockFetch as any);
+        const r = await v.checkExistence('USDC', VALID_ISSUER, HORIZON_URL);
+        expect(r.exists).toBe(false);
+        expect(r.error).toBe('Horizon returned a malformed assets response');
+    });
+
+    it('returns exists: false with error when response body is null', async () => {
+        const mockFetch = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => null,
+        });
+        const v = new StellarAssetValidator(mockFetch as any);
+        const r = await v.checkExistence('USDC', VALID_ISSUER, HORIZON_URL);
+        expect(r.exists).toBe(false);
+        expect(r.error).toBeUndefined();
     });
 
     it('returns error on HTTP failure', async () => {

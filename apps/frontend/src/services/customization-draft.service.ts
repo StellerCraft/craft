@@ -1,15 +1,6 @@
 import { createClient } from '@/lib/supabase/server';
 import type { CustomizationConfig } from '@craft/types';
 
-const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
-const VALID_NETWORKS = ['mainnet', 'testnet', 'futurenet'] as const;
-const FEATURE_KEYS = [
-    'enableCharts',
-    'enableTransactionHistory',
-    'enableAnalytics',
-    'enableNotifications',
-] as const;
-
 const DEFAULT_CONFIG: CustomizationConfig = {
     branding: {
         appName: '',
@@ -29,23 +20,30 @@ const DEFAULT_CONFIG: CustomizationConfig = {
     },
 };
 
-function asRecord(value: unknown): Record<string, unknown> {
-    return value && typeof value === 'object' && !Array.isArray(value)
-        ? (value as Record<string, unknown>)
-        : {};
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const STELLAR_NETWORKS = new Set(['testnet', 'mainnet', 'futurenet']);
+const FEATURE_KEYS = [
+    'enableCharts',
+    'enableTransactionHistory',
+    'enableAnalytics',
+    'enableNotifications',
+] as const;
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function asString(value: unknown, fallback: string): string {
+function pickString(value: unknown, fallback: string): string {
     return typeof value === 'string' ? value : fallback;
 }
 
-function asColor(value: unknown, fallback: string): string {
+function pickColor(value: unknown, fallback: string): string {
     return typeof value === 'string' && HEX_COLOR_RE.test(value.trim())
-        ? value.trim().toLowerCase()
+        ? value.trim()
         : fallback;
 }
 
-function asBoolean(value: unknown, fallback: boolean): boolean {
+function pickBoolean(value: unknown, fallback: boolean): boolean {
     return typeof value === 'boolean' ? value : fallback;
 }
 
@@ -53,49 +51,68 @@ function asBoolean(value: unknown, fallback: boolean): boolean {
  * Deep-merge persisted JSONB with defaults so partial/stale drafts are always
  * safe to hand to the UI without crashing on missing fields.
  *
- * The output is canonical: keys are emitted in a fixed order and values are
- * coerced/validated, so the UI can compare a live config against the persisted
- * snapshot to detect unsaved changes deterministically.
+ * Malformed values (non-objects, wrong primitive types, invalid colors or
+ * unknown networks) are discarded in favour of the defaults so a stale or
+ * corrupted draft can never poison the preview.
  */
 export function normalizeDraftConfig(raw: unknown): CustomizationConfig {
-    const src = asRecord(raw);
-    const branding = asRecord(src.branding);
-    const features = asRecord(src.features);
-    const stellar = asRecord(src.stellar);
+    let parsed: unknown = raw;
 
-    const network = asString(stellar.network, DEFAULT_CONFIG.stellar.network);
-    const validNetwork = (VALID_NETWORKS as readonly string[]).includes(network)
-        ? (network as CustomizationConfig['stellar']['network'])
-        : DEFAULT_CONFIG.stellar.network;
-
-    const normalizedFeatures = {} as CustomizationConfig['features'];
-    for (const key of FEATURE_KEYS) {
-        (normalizedFeatures as Record<string, boolean>)[key] = asBoolean(
-            features[key],
-            DEFAULT_CONFIG.features[key]
-        );
+    // Persisted JSONB may arrive as a JSON string (e.g. legacy rows).
+    if (typeof parsed === 'string') {
+        try {
+            parsed = JSON.parse(parsed);
+        } catch {
+            parsed = null;
+        }
     }
+
+    const src = isPlainObject(parsed) ? parsed : {};
+    const branding = isPlainObject(src.branding) ? src.branding : {};
+    const features = isPlainObject(src.features) ? src.features : {};
+    const stellar = isPlainObject(src.stellar) ? src.stellar : {};
+
+    const network = pickString(stellar.network, DEFAULT_CONFIG.stellar.network);
 
     return {
         branding: {
-            appName: asString(branding.appName, DEFAULT_CONFIG.branding.appName),
-            primaryColor: asColor(
+            appName: pickString(branding.appName, DEFAULT_CONFIG.branding.appName),
+            primaryColor: pickColor(
                 branding.primaryColor,
                 DEFAULT_CONFIG.branding.primaryColor
             ),
-            secondaryColor: asColor(
+            secondaryColor: pickColor(
                 branding.secondaryColor,
                 DEFAULT_CONFIG.branding.secondaryColor
             ),
-            fontFamily: asString(
+            fontFamily: pickString(
                 branding.fontFamily,
                 DEFAULT_CONFIG.branding.fontFamily
             ),
         },
-        features: normalizedFeatures,
+        features: {
+            enableCharts: pickBoolean(
+                features.enableCharts,
+                DEFAULT_CONFIG.features.enableCharts
+            ),
+            enableTransactionHistory: pickBoolean(
+                features.enableTransactionHistory,
+                DEFAULT_CONFIG.features.enableTransactionHistory
+            ),
+            enableAnalytics: pickBoolean(
+                features.enableAnalytics,
+                DEFAULT_CONFIG.features.enableAnalytics
+            ),
+            enableNotifications: pickBoolean(
+                features.enableNotifications,
+                DEFAULT_CONFIG.features.enableNotifications
+            ),
+        },
         stellar: {
-            network: validNetwork,
-            horizonUrl: asString(
+            network: STELLAR_NETWORKS.has(network)
+                ? network
+                : DEFAULT_CONFIG.stellar.network,
+            horizonUrl: pickString(
                 stellar.horizonUrl,
                 DEFAULT_CONFIG.stellar.horizonUrl
             ),
@@ -108,58 +125,75 @@ export function normalizeDraftConfig(raw: unknown): CustomizationConfig {
  * callers get a deterministic error instead of writing corrupt JSONB.
  */
 export function validateDraftConfig(config: unknown): CustomizationConfig {
-    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    if (!isPlainObject(config)) {
         throw new Error('Invalid customization config: expected an object');
     }
 
-    const src = config as Record<string, unknown>;
-    const branding = src.branding;
-    const features = src.features;
-    const stellar = src.stellar;
+    const { branding, features, stellar } = config;
 
-    if (!branding || typeof branding !== 'object' || Array.isArray(branding)) {
+    if (!isPlainObject(branding)) {
         throw new Error('Invalid customization config: missing branding');
     }
-    if (!features || typeof features !== 'object' || Array.isArray(features)) {
+    if (!isPlainObject(features)) {
         throw new Error('Invalid customization config: missing features');
     }
-    if (!stellar || typeof stellar !== 'object' || Array.isArray(stellar)) {
+    if (!isPlainObject(stellar)) {
         throw new Error('Invalid customization config: missing stellar');
     }
 
-    const b = branding as Record<string, unknown>;
-    if (typeof b.appName !== 'string') {
+    if (typeof branding.appName !== 'string') {
         throw new Error('Invalid customization config: branding.appName must be a string');
     }
-    if (typeof b.primaryColor !== 'string' || !HEX_COLOR_RE.test(b.primaryColor.trim())) {
+    if (
+        typeof branding.primaryColor !== 'string' ||
+        !HEX_COLOR_RE.test(branding.primaryColor.trim())
+    ) {
         throw new Error('Invalid customization config: branding.primaryColor must be a hex color');
     }
-    if (typeof b.secondaryColor !== 'string' || !HEX_COLOR_RE.test(b.secondaryColor.trim())) {
+    if (
+        typeof branding.secondaryColor !== 'string' ||
+        !HEX_COLOR_RE.test(branding.secondaryColor.trim())
+    ) {
         throw new Error('Invalid customization config: branding.secondaryColor must be a hex color');
     }
-    if (typeof b.fontFamily !== 'string') {
+    if (typeof branding.fontFamily !== 'string') {
         throw new Error('Invalid customization config: branding.fontFamily must be a string');
     }
 
-    const f = features as Record<string, unknown>;
     for (const key of FEATURE_KEYS) {
-        if (typeof f[key] !== 'boolean') {
+        if (typeof features[key] !== 'boolean') {
             throw new Error(`Invalid customization config: features.${key} must be a boolean`);
         }
     }
 
-    const s = stellar as Record<string, unknown>;
-    if (
-        typeof s.network !== 'string' ||
-        !(VALID_NETWORKS as readonly string[]).includes(s.network)
-    ) {
+    if (typeof stellar.network !== 'string' || !STELLAR_NETWORKS.has(stellar.network)) {
         throw new Error('Invalid customization config: stellar.network is not supported');
     }
-    if (typeof s.horizonUrl !== 'string' || s.horizonUrl.trim().length === 0) {
+    if (typeof stellar.horizonUrl !== 'string' || stellar.horizonUrl.trim().length === 0) {
         throw new Error('Invalid customization config: stellar.horizonUrl must be a non-empty string');
     }
 
     return normalizeDraftConfig(config);
+}
+
+/**
+ * Map a Supabase/PostgREST error to a safe, user-facing message without
+ * leaking internal provider payloads or credentials.
+ */
+function toSafeError(error: any, fallback: string): Error {
+    const code: string | undefined = error?.code;
+    const status: number | undefined = error?.status;
+
+    if (code === '42501' || status === 401 || status === 403) {
+        return new Error('Forbidden');
+    }
+    if (code === '57014' || status === 408 || status === 504) {
+        return new Error('Request timed out. Please try again.');
+    }
+    if (code === 'PGRST301' || status === 429 || status === 503) {
+        return new Error('Service temporarily unavailable. Please try again.');
+    }
+    return new Error(fallback);
 }
 
 export interface CustomizationDraft {
@@ -211,7 +245,10 @@ export class CustomizationDraftService {
             .single();
 
         if (error) {
-            throw new Error(`Failed to save draft: ${error.message}`);
+            throw toSafeError(error, 'Failed to save draft');
+        }
+        if (!data) {
+            throw new Error('Failed to save draft');
         }
 
         return this.mapRow(data);
@@ -234,7 +271,7 @@ export class CustomizationDraftService {
             .single();
 
         if (error?.code === 'PGRST116') return null; // no rows
-        if (error) throw new Error(`Failed to get draft: ${error.message}`);
+        if (error) throw toSafeError(error, 'Failed to get draft');
 
         return data ? this.mapRow(data) : null;
     }
@@ -256,7 +293,7 @@ export class CustomizationDraftService {
             .single();
 
         if (error?.code === 'PGRST116') return null;
-        if (error) throw new Error(`Failed to load deployment: ${error.message}`);
+        if (error) throw toSafeError(error, 'Failed to load deployment');
         if (!deployment) return null;
         if (deployment.user_id !== userId) throw new Error('Forbidden');
 
@@ -264,13 +301,17 @@ export class CustomizationDraftService {
     }
 
     private mapRow(row: any): CustomizationDraft {
+        const createdAt = new Date(row?.created_at);
+        const updatedAt = new Date(row?.updated_at);
+        const now = new Date();
+
         return {
             id: row.id,
             userId: row.user_id,
             templateId: row.template_id,
             customizationConfig: normalizeDraftConfig(row.customization_config),
-            createdAt: new Date(row.created_at),
-            updatedAt: new Date(row.updated_at),
+            createdAt: Number.isNaN(createdAt.getTime()) ? now : createdAt,
+            updatedAt: Number.isNaN(updatedAt.getTime()) ? now : updatedAt,
         };
     }
 }

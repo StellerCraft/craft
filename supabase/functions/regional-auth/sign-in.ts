@@ -201,7 +201,7 @@ async function handleSignIn(req: Request): Promise<Response> {
     context.region = signinRegion;
 
     // Verify token is valid
-    const tokenVerification = await verifyRegionalJWT(session.access_token, signinRegion);
+    const tokenVerification = await verifyRegionalJWT(session.access_token, signinRegion, user.id);
 
     if (!tokenVerification.valid) {
       await logAuthEvent(user.id, 'failure', signinRegion, requestId, {

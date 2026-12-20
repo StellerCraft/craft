@@ -5,7 +5,20 @@ export type DeepPartial<T> = {
     [P in keyof T]?: T[P] extends object ? DeepPartial<T[P]> : T[P];
 };
 
-export interface PreviewPayload {
+/**
+ * Identity metadata used to detect stale preview drafts and out-of-order responses.
+ * All fields are optional to remain backward compatible with existing consumers.
+ */
+export interface PreviewRequestIdentity {
+    /** Identifier of the draft being previewed. */
+    draftId?: string;
+    /** Monotonically increasing version of the draft, used to reject stale responses. */
+    version?: number;
+    /** Identifier of the individual preview request, used to correlate responses. */
+    requestId?: string;
+}
+
+export interface PreviewPayload extends PreviewRequestIdentity {
     customization: CustomizationConfig;
     mockData: StellarMockData;
     timestamp: string;
@@ -16,7 +29,7 @@ export interface PreviewAsset {
     type: 'image' | 'font' | 'icon';
 }
 
-export interface PreviewData {
+export interface PreviewData extends PreviewRequestIdentity {
     html: string;
     css: string;
     assets: PreviewAsset[];
@@ -28,7 +41,7 @@ export interface PreviewUpdate {
     requiresMockDataRefresh: boolean;
 }
 
-export interface PreviewUpdatePayload {
+export interface PreviewUpdatePayload extends PreviewRequestIdentity {
     customization: CustomizationConfig;
     mockData?: StellarMockData;
     changedFields: string[];

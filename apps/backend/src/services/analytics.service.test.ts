@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { AnalyticsService } from './analytics.service';
+import { AnalyticsService, escapeCsvCell } from './analytics.service';
 
 // ── Supabase mock ─────────────────────────────────────────────────────────────
 
@@ -92,5 +92,66 @@ describe('AnalyticsService — recordPageView', () => {
         expect(mockInsert).toHaveBeenCalledWith(
             expect.objectContaining({ deployment_id: '' })
         );
+    });
+});
+
+// ── CSV export — formula injection and escaping ───────────────────────────────
+
+describe('AnalyticsService — exportAnalytics CSV safety', () => {
+    const service = new AnalyticsService();
+
+    function mockRows(metricTypes: string[]) {
+        vi.spyOn(service as any, 'getAnalytics').mockResolvedValue(
+            metricTypes.map((metricType, i) => ({
+                id: String(i),
+                metricType,
+                metricValue: 1,
+                recordedAt: new Date('2026-03-01T00:00:00.000Z'),
+            }))
+        );
+    }
+
+    beforeEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it('returns header-only CSV when there are no rows', async () => {
+        mockRows([]);
+        expect(await service.exportAnalytics('dep-1')).toBe('Metric Type,Value,Recorded At');
+    });
+
+    it('neutralises cells starting with formula characters', async () => {
+        mockRows(['=1+1', '+1', '-2', '@SUM(A1)']);
+        const lines = (await service.exportAnalytics('dep-1')).split('\n');
+        expect(lines[1].startsWith("'=1+1,")).toBe(true);
+        expect(lines[2].startsWith("'+1,")).toBe(true);
+        expect(lines[3].startsWith("'-2,")).toBe(true);
+        expect(lines[4].startsWith("'@SUM(A1),")).toBe(true);
+    });
+
+    it('quotes cells containing commas, quotes, or newlines', async () => {
+        mockRows(['page,view', 'say "hi"', 'line\nbreak']);
+        const csv = await service.exportAnalytics('dep-1');
+        expect(csv).toContain('"page,view",1,');
+        expect(csv).toContain('"say ""hi""",1,');
+        expect(csv).toContain('"line\nbreak",1,');
+    });
+
+    it('leaves ordinary values unchanged', async () => {
+        mockRows(['page_view']);
+        const lines = (await service.exportAnalytics('dep-1')).split('\n');
+        expect(lines[1]).toBe('page_view,1,2026-03-01T00:00:00.000Z');
+    });
+});
+
+describe('escapeCsvCell', () => {
+    it.each([
+        ['plain', 'plain'],
+        ['=1+1', "'=1+1"],
+        ['a,b', '"a,b"'],
+        ['a"b', '"a""b"'],
+        ['', ''],
+    ])('escapes %j -> %j', (input, expected) => {
+        expect(escapeCsvCell(input)).toBe(expected);
     });
 });

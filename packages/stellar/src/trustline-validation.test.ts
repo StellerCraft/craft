@@ -657,4 +657,50 @@ describe('verifyIssuerExists', () => {
     expect(spy).toHaveBeenCalledTimes(callCountBeforeEviction + 2);
     expect(spy).toHaveBeenCalledWith(firstIssuer);
   });
+
+  describe('asset issuance contract validator regression matrix (#1648)', () => {
+    it('accepts a valid issuer contract account when no authorization flag is required', async () => {
+      vi.spyOn(Horizon.Server.prototype, 'loadAccount').mockResolvedValue({
+        id: issuer,
+        flags: { auth_required: false },
+      } as unknown as Horizon.ServerApi.AccountRecord);
+
+      await expect(verifyIssuerExists(issuer, HORIZON)).resolves.toEqual({ valid: true });
+    });
+
+    it('rejects a missing issuer contract with a stable reason', async () => {
+      vi.spyOn(Horizon.Server.prototype, 'loadAccount').mockRejectedValue({ response: { status: 404 } });
+
+      await expect(verifyIssuerExists(issuer, HORIZON)).resolves.toEqual({ valid: false, reason: 'issuer_not_found' });
+    });
+
+    it('rejects an issuer contract that does not meet required KYC authorization', async () => {
+      vi.spyOn(Horizon.Server.prototype, 'loadAccount').mockResolvedValue({
+        id: issuer,
+        flags: { auth_required: false },
+      } as unknown as Horizon.ServerApi.AccountRecord);
+
+      await expect(verifyIssuerExists(issuer, HORIZON, true)).resolves.toEqual({ valid: false, reason: 'auth_required' });
+    });
+
+    it('returns a controlled failure for malformed network responses', async () => {
+      vi.spyOn(Horizon.Server.prototype, 'loadAccount').mockRejectedValue(new Error('network failure with private details'));
+
+      const result = await verifyIssuerExists(issuer, HORIZON);
+      expect(result.valid).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('private details');
+    });
+
+    it('does not call Horizon again after a successful validation retry', async () => {
+      const loadAccount = vi.spyOn(Horizon.Server.prototype, 'loadAccount').mockResolvedValue({
+        id: issuer,
+        flags: { auth_required: true },
+      } as unknown as Horizon.ServerApi.AccountRecord);
+
+      await verifyIssuerExists(issuer, HORIZON, true);
+      await verifyIssuerExists(issuer, HORIZON, true);
+
+      expect(loadAccount).toHaveBeenCalledTimes(1);
+    });
+  });
 });
