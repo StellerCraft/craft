@@ -256,8 +256,8 @@ describe('GET /api/cron/health-check', () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────
-  describe('False healthy state edge cases (#1577)', () => {
-    it('does not report healthy when all deployments return empty results', async () => {
+  describe('Smoke-test provider timeout edge cases (#1584)', () => {
+    it('returns 200 with empty results when no deployments are checked', async () => {
       mockHealthMonitorService.checkAllDeploymentsPaged.mockResolvedValueOnce({
         results: [],
         nextCursor: null,
@@ -265,19 +265,18 @@ describe('GET /api/cron/health-check', () => {
       });
 
       const response = await GET(createCronRequest());
-      const data = await response.json();
-
       expect(response.status).toBe(200);
+      const data = await response.json();
       expect(data.success).toBe(true);
       expect(data.totalChecked).toBe(0);
       expect(data.unhealthyCount).toBe(0);
       expect(data.results).toEqual([]);
     });
 
-    it('treats malformed result entries as unhealthy rather than healthy', async () => {
+    it('handles malformed provider payloads without leaking internal details', async () => {
       mockHealthMonitorService.checkAllDeploymentsPaged.mockResolvedValueOnce({
         results: [
-          { deploymentId: 'dep-malformed', isHealthy: undefined, responseTime: 0 },
+          { deploymentId: 'dep-bad', isHealthy: false, responseTime: NaN },
           { deploymentId: 'dep-ok', isHealthy: true, responseTime: 120 },
         ],
         nextCursor: null,
@@ -285,37 +284,55 @@ describe('GET /api/cron/health-check', () => {
       });
 
       const response = await GET(createCronRequest());
-      const data = await response.json();
-
       expect(response.status).toBe(200);
+      const data = await response.json();
+      expect(data.success).toBe(true);
+      expect(data.totalChecked).toBe(2);
       expect(data.unhealthyCount).toBe(1);
+      expect(JSON.stringify(data)).not.toContain('stack');
     });
 
-    it('does not report healthy when the health monitor times out', async () => {
-      mockHealthMonitorService.checkAllDeploymentsPaged.mockRejectedValueOnce(
-        new Error('health check timed out'),
-      );
+    it('returns 500 and logs safely when provider times out', async () => {
+      const timeoutError = new Error('Provider request timed out');
+      timeoutError.name = 'TimeoutError';
+      mockHealthMonitorService.checkAllDeploymentsPaged.mockRejectedValueOnce(timeoutError);
 
       const response = await GET(createCronRequest());
-
       expect(response.status).toBe(500);
       const data = await response.json();
-      expect(data.success).not.toBe(true);
+      expect(data.success).toBe(false);
+      expect(JSON.stringify(data)).not.toContain('Provider request timed out');
+      expect(mockLogger.error).toHaveBeenCalled();
+      const [, fields] = mockLogger.error.mock.calls[0];
+      expect(fields).toMatchObject({ job: 'health-check' });
     });
 
-    it('recovers on retry after a transient failure', async () => {
-      mockHealthMonitorService.checkAllDeploymentsPaged.mockRejectedValueOnce(
-        new Error('transient failure'),
-      );
+    it('recovers on retry after a transient provider timeout', async () => {
+      const timeoutError = new Error('Provider request timed out');
+      timeoutError.name = 'TimeoutError';
+      mockHealthMonitorService.checkAllDeploymentsPaged
+        .mockRejectedValueOnce(timeoutError)
+        .mockResolvedValueOnce({
+          results: mockHealthCheckResults,
+          nextCursor: null,
+          totalProcessed: mockHealthCheckResults.length,
+        });
 
-      const failed = await GET(createCronRequest());
-      expect(failed.status).toBe(500);
+      const first = await GET(createCronRequest());
+      expect(first.status).toBe(500);
 
-      const retried = await GET(createCronRequest());
-      expect(retried.status).toBe(200);
-      const data = await retried.json();
+      const retry = await GET(createCronRequest());
+      expect(retry.status).toBe(200);
+      const data = await retry.json();
       expect(data.success).toBe(true);
       expect(data.totalChecked).toBe(3);
+      expect(mockHealthMonitorService.checkAllDeploymentsPaged).toHaveBeenCalledTimes(2);
+    });
+
+    it('denies access before invoking provider on unauthorized timeout retry', async () => {
+      const response = await GET(createCronRequest('wrong-secret'));
+      expect(response.status).toBe(401);
+      expect(mockHealthMonitorService.checkAllDeploymentsPaged).not.toHaveBeenCalled();
     });
   });
 

@@ -109,4 +109,87 @@ describe('GET /api/cron/sync-deployment-status', () => {
         const response = await GET(request);
         expect(response.status).toBe(500);
     });
+
+    it('skips deployments missing a project id without failing the batch', async () => {
+        const staleDeployments = [
+            { vercel_deployment_id: 'v1', project_id: null },
+            { vercel_deployment_id: 'v2', project_id: 'proj-2' },
+        ];
+
+        mockSupabase.lt.mockResolvedValue({ data: staleDeployments, error: null });
+
+        const { githubToVercelDeploymentService } = await import('@/services/github-to-vercel-deployment.service');
+        vi.mocked(githubToVercelDeploymentService.syncDeploymentStatus)
+            .mockResolvedValueOnce({ id: 'd2' } as any);
+
+        const request = new NextRequest('http://localhost:4001/api/cron/sync-deployment-status', {
+            method: 'GET',
+            headers: {
+                authorization: `Bearer ${CRON_SECRET}`,
+            },
+        });
+
+        const response = await GET(request);
+        expect(response.status).toBe(200);
+
+        const data = await response.json();
+        expect(data).toEqual({ synced: 1, failed: 1 });
+        expect(githubToVercelDeploymentService.syncDeploymentStatus).toHaveBeenCalledTimes(1);
+        expect(githubToVercelDeploymentService.syncDeploymentStatus).toHaveBeenCalledWith('v2');
+    });
+
+    it('handles malformed deployment rows with missing vercel_deployment_id', async () => {
+        const staleDeployments = [
+            { vercel_deployment_id: null, project_id: 'proj-1' },
+            { vercel_deployment_id: 'v2', project_id: 'proj-2' },
+        ];
+
+        mockSupabase.lt.mockResolvedValue({ data: staleDeployments, error: null });
+
+        const { githubToVercelDeploymentService } = await import('@/services/github-to-vercel-deployment.service');
+        vi.mocked(githubToVercelDeploymentService.syncDeploymentStatus)
+            .mockResolvedValueOnce({ id: 'd2' } as any);
+
+        const request = new NextRequest('http://localhost:4001/api/cron/sync-deployment-status', {
+            method: 'GET',
+            headers: {
+                authorization: `Bearer ${CRON_SECRET}`,
+            },
+        });
+
+        const response = await GET(request);
+        expect(response.status).toBe(200);
+
+        const data = await response.json();
+        expect(data).toEqual({ synced: 1, failed: 1 });
+        expect(githubToVercelDeploymentService.syncDeploymentStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it('counts timeout and retryable failures without aborting the batch', async () => {
+        const staleDeployments = [
+            { vercel_deployment_id: 'v1', project_id: 'proj-1' },
+            { vercel_deployment_id: 'v2', project_id: 'proj-2' },
+        ];
+
+        mockSupabase.lt.mockResolvedValue({ data: staleDeployments, error: null });
+
+        const { githubToVercelDeploymentService } = await import('@/services/github-to-vercel-deployment.service');
+        vi.mocked(githubToVercelDeploymentService.syncDeploymentStatus)
+            .mockRejectedValueOnce(new Error('Request timed out'))
+            .mockResolvedValueOnce({ id: 'd2' } as any);
+
+        const request = new NextRequest('http://localhost:4001/api/cron/sync-deployment-status', {
+            method: 'GET',
+            headers: {
+                authorization: `Bearer ${CRON_SECRET}`,
+            },
+        });
+
+        const response = await GET(request);
+        expect(response.status).toBe(200);
+
+        const data = await response.json();
+        expect(data).toEqual({ synced: 1, failed: 1 });
+        expect(githubToVercelDeploymentService.syncDeploymentStatus).toHaveBeenCalledTimes(2);
+    });
 });

@@ -187,88 +187,237 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /cron/notifications:
+    post:
+      summary: Dispatch scheduled notifications
+      description: |
+        Cron-only endpoint. Requires a Bearer token in the `Authorization`
+        header whose value matches the server's `CRON_SECRET` environment
+        variable. Authentication is enforced by `withCronAuth`; requests with a
+        missing or invalid token are rejected with `401`.
+      operationId: cronNotifications
+      tags:
+        - Cron
+      security:
+        - cronBearer: []
+      responses:
+        '200':
+          description: Notifications dispatched successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: |
+            Unauthorized - the `Authorization` header is missing, malformed, or
+            does not match `CRON_SECRET`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: 'Unauthorized: invalid or missing cron signature'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /cron/encryption-key-rotation:
+    post:
+      summary: Rotate encryption keys
+      description: |
+        Cron-only endpoint that rotates encryption keys. Requires a Bearer token
+        in the `Authorization` header whose value matches the server's
+        `CRON_SECRET` environment variable. Authentication is enforced by
+        `withCronAuth`; requests with a missing or invalid token are rejected
+        with `401`.
+
+        Rotation is idempotent and safe to retry. When no rotation is due, the
+        endpoint returns `200` with `rotated: false`. Malformed rotation input
+        returns `400`; a rotation that exceeds the configured timeout returns
+        `504` and may be retried.
+      operationId: cronEncryptionKeyRotation
+      tags:
+        - Cron
+      security:
+        - cronBearer: []
+      responses:
+        '200':
+          description: Rotation completed or no rotation was due
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - rotated
+                properties:
+                  rotated:
+                    type: boolean
+                    description: Whether a key rotation was performed.
+        '400':
+          description: Malformed rotation request or invalid rotation parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: |
+            Unauthorized - the `Authorization` header is missing, malformed, or
+            does not match `CRON_SECRET`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: 'Unauthorized: invalid or missing cron signature'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: Rotation timed out; the operation is safe to retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /branding/upload:
+    post:
+      summary: Upload a branding asset
+      description: |
+        Uploads a branding asset (logo, favicon, etc.). The request body is
+        limited to 2 MB (`MAX_BRANDING_UPLOAD_BYTES`), enforced server-side.
+        Accepted file types: `image/png`, `image/jpeg`, `image/svg+xml`, `image/webp`.
+      operationId: uploadBrandingAsset
+      tags:
+        - Branding
+      responses:
+        '200':
+          description: Cleanup completed successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: |
+            Unauthorized - the `Authorization` header is missing, malformed, or
+            does not match `CRON_SECRET`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: 'Unauthorized: invalid or missing cron signature'
+        '422':
+          description: Unprocessable entity - unsupported file type or invalid payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /admin/analytics/metadata:
+    get:
+      summary: Get admin analytics metadata
+      description: |
+        Returns analytics metadata for the admin dashboard. Requires an
+        authenticated admin session; requests without admin authorization are
+        rejected with `401` or `403`. Malformed query parameters return `400`.
+        If the metadata provider times out, the endpoint returns `504` and the
+        request may be retried. Internal provider payloads and PII are never
+        included in responses or logs.
+      operationId: getAdminAnalyticsMetadata
+      tags:
+        - Admin
+      security:
+        - adminSession: []
+      parameters:
+        - name: range
+          in: query
+          required: false
+          description: Optional analytics time range (e.g. `7d`, `30d`, `90d`).
+          schema:
+            type: string
+            enum:
+              - 7d
+              - 30d
+              - 90d
+      responses:
+        '200':
+          description: Analytics metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - range
+                  - metrics
+                properties:
+                  range:
+                    type: string
+                    description: Resolved analytics range.
+                  metrics:
+                    type: array
+                    items:
+                      type: string
+                    description: Available metric identifiers.
+        '400':
+          description: Malformed analytics metadata request or invalid parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized - missing or invalid admin session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden - authenticated user lacks admin access.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: Analytics metadata provider timed out; the request is safe to retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
+      description: Bearer token matching the server's `CRON_SECRET` environment variable.
+    adminSession:
+      type: apiKey
+      in: cookie
+      name: session
+      description: Authenticated admin session cookie.
   schemas:
-    CustomizationValidationRequest:
-      type: object
-      required:
-        - name
-      properties:
-        name:
-          type: string
-          minLength: 1
-          maxLength: 200
-        description:
-          type: string
-          maxLength: 2000
-        options:
-          type: object
-          additionalProperties: true
-    CustomizationValidationSuccess:
-      type: object
-      required:
-        - valid
-      properties:
-        valid:
-          type: boolean
-          enum:
-            - true
-        normalized:
-          type: object
-          additionalProperties: true
-    CustomizationError:
+    Error:
       type: object
       required:
         - error
       properties:
         error:
-          type: object
-          required:
-            - code
-            - message
-            - retryable
-          properties:
-            code:
-              type: string
-              description: >-
-                Stable, machine-readable error code. Deterministic for a given
-                failure class.
-              enum:
-                - INVALID_INPUT
-                - UNAUTHENTICATED
-                - FORBIDDEN
-                - TIMEOUT
-                - RATE_LIMITED
-                - INTERNAL_ERROR
-                - SERVICE_UNAVAILABLE
-            message:
-              type: string
-              description: >-
-                Safe, human-readable message. Never contains secrets,
-                credentials, PII, or internal provider payloads.
-            retryable:
-              type: boolean
-              description: Whether the caller may safely retry the request.
-            details:
-              type: array
-              description: >-
-                Optional field-level validation details. Only safe field names
-                and issue codes are included.
-              items:
-                type: object
-                required:
-                  - field
-                  - issue
-                properties:
-                  field:
-                    type: string
-                  issue:
-                    type: string
+          type: string
+    Template:
+      type: object
+      properties:
+        url:
+          type: string
+        name:
+          type: string
     BillingPortalSession:
       type: object
       required:

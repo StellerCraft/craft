@@ -6,20 +6,53 @@ interface SmokeResult {
     passed: boolean;
     status?: number;
     error?: string;
+    timedOut?: boolean;
 }
 
 const BASE_URL = process.env.NEXT_PUBLIC_APP_URL ?? 'http://localhost:4001';
+const PROBE_TIMEOUT_MS = 10_000;
+const PROBE_MAX_ATTEMPTS = 2;
+const PROBE_RETRY_DELAY_MS = 250;
 
-async function probe(name: string, path: string, init?: RequestInit): Promise<SmokeResult> {
+function isTimeoutError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const name = (err as { name?: string }).name;
+    return name === 'TimeoutError' || name === 'AbortError';
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function probeOnce(name: string, path: string, init?: RequestInit): Promise<SmokeResult> {
     try {
         const res = await fetch(`${BASE_URL}${path}`, {
             ...init,
-            signal: AbortSignal.timeout(10_000),
+            signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
         });
         return { name, passed: res.ok || res.status === 401, status: res.status };
-    } catch (err: any) {
-        return { name, passed: false, error: err.message };
+    } catch (err: unknown) {
+        if (isTimeoutError(err)) {
+            return { name, passed: false, timedOut: true, error: 'timeout' };
+        }
+        // Avoid leaking internal provider payloads or stack details in responses/logs.
+        return { name, passed: false, error: 'request_failed' };
     }
+}
+
+async function probe(name: string, path: string, init?: RequestInit): Promise<SmokeResult> {
+    let lastResult: SmokeResult = { name, passed: false, error: 'request_failed' };
+    for (let attempt = 1; attempt <= PROBE_MAX_ATTEMPTS; attempt++) {
+        lastResult = await probeOnce(name, path, init);
+        if (lastResult.passed) return lastResult;
+        // Retry only on transient failures (timeouts or network errors), not on
+        // definitive HTTP responses such as 5xx that already returned a status.
+        if (lastResult.status !== undefined) return lastResult;
+        if (attempt < PROBE_MAX_ATTEMPTS) {
+            await sleep(PROBE_RETRY_DELAY_MS);
+        }
+    }
+    return lastResult;
 }
 
 /**

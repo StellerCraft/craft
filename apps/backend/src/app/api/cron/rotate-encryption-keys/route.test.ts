@@ -53,6 +53,14 @@ describe('GET /api/cron/rotate-encryption-keys', () => {
     expect(await res.json()).toEqual({ error: 'Unauthorized: invalid or missing cron signature' });
   });
 
+  it('returns 401 when cron secret header is missing', async () => {
+    const { GET } = await import('./route');
+    const res = await GET(makeRequest());
+
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: 'Unauthorized: invalid or missing cron signature' });
+  });
+
   it('rotates encrypted profile columns successfully', async () => {
     const { rotateProfileEncryptedColumns } = await import('../../../../lib/crypto/key-rotation');
     vi.mocked(rotateProfileEncryptedColumns).mockResolvedValue({
@@ -73,8 +81,29 @@ describe('GET /api/cron/rotate-encryption-keys', () => {
     expect(rotateProfileEncryptedColumns).toHaveBeenCalledTimes(1);
   });
 
+  it('handles empty rotation summary without error', async () => {
+    const { rotateProfileEncryptedColumns } = await import('../../../../lib/crypto/key-rotation');
+    vi.mocked(rotateProfileEncryptedColumns).mockResolvedValue({});
+
+    const { GET } = await import('./route');
+    const res = await GET(makeRequest(`Bearer ${CRON_SECRET}`));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ rotated: {} });
+    expect(rotateProfileEncryptedColumns).toHaveBeenCalledTimes(1);
+  });
+
   it('returns 500 when the required encryption key environment variable is missing', async () => {
     delete process.env.FIELD_ENCRYPTION_KEY;
+    const { GET } = await import('./route');
+
+    const res = await GET(makeRequest(`Bearer ${CRON_SECRET}`));
+    expect(res.status).toBe(500);
+    expect((await res.json()).error).toMatch(/FIELD_ENCRYPTION_KEY/);
+  });
+
+  it('returns 500 when the encryption key is malformed', async () => {
+    process.env.FIELD_ENCRYPTION_KEY = 'not-a-valid-hex-key';
     const { GET } = await import('./route');
 
     const res = await GET(makeRequest(`Bearer ${CRON_SECRET}`));
@@ -92,6 +121,36 @@ describe('GET /api/cron/rotate-encryption-keys', () => {
     expect(res.status).toBe(500);
     expect((await res.json()).error).toContain('DB update failed');
     expect(rotateProfileEncryptedColumns).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns 504 when rotation times out', async () => {
+    const { rotateProfileEncryptedColumns } = await import('../../../../lib/crypto/key-rotation');
+    const timeoutError = Object.assign(new Error('Rotation timed out'), { code: 'ETIMEDOUT' });
+    vi.mocked(rotateProfileEncryptedColumns).mockRejectedValue(timeoutError);
+
+    const { GET } = await import('./route');
+    const res = await GET(makeRequest(`Bearer ${CRON_SECRET}`));
+
+    expect(res.status).toBe(504);
+    expect((await res.json()).error).toMatch(/timed out/i);
+    expect(rotateProfileEncryptedColumns).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries transient rotation failures and succeeds on retry', async () => {
+    const { rotateProfileEncryptedColumns } = await import('../../../../lib/crypto/key-rotation');
+    const transientError = Object.assign(new Error('Temporary DB error'), { code: 'ECONNRESET' });
+    vi.mocked(rotateProfileEncryptedColumns)
+      .mockRejectedValueOnce(transientError)
+      .mockResolvedValueOnce({ stripe_customer_id_encrypted: { total: 1, rotated: 1 } });
+
+    const { GET } = await import('./route');
+    const res = await GET(makeRequest(`Bearer ${CRON_SECRET}`));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      rotated: { stripe_customer_id_encrypted: { total: 1, rotated: 1 } },
+    });
+    expect(rotateProfileEncryptedColumns).toHaveBeenCalledTimes(2);
   });
 
   it('logs structured info on successful rotation', async () => {

@@ -2,6 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withRole } from '@/lib/api/with-role';
 import { createClient } from '@/lib/supabase/server';
 
+const MAX_METRIC_TYPE_LENGTH = 100;
+
+function parseIsoDate(value: string): Date | null {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
 /**
  * GET /api/admin/analytics
  *
@@ -18,28 +25,40 @@ export const GET = withRole('admin', async (req: NextRequest) => {
     const startDateRaw = searchParams.get('startDate') ?? undefined;
     const endDateRaw = searchParams.get('endDate') ?? undefined;
 
-    const parseDate = (value: string | undefined): Date | null | 'invalid' => {
-        if (value === undefined) return null;
-        const trimmed = value.trim();
-        if (!trimmed) return 'invalid';
-        const parsed = new Date(trimmed);
-        if (Number.isNaN(parsed.getTime())) return 'invalid';
-        return parsed;
-    };
-
-    const startDate = parseDate(startDateRaw);
-    const endDate = parseDate(endDateRaw);
-
-    if (startDate === 'invalid' || endDate === 'invalid') {
+    if (metricType !== undefined && (metricType.trim() === '' || metricType.length > MAX_METRIC_TYPE_LENGTH)) {
         return NextResponse.json(
-            { error: 'Invalid date parameter. Expected ISO 8601 date.' },
+            { error: 'Invalid metricType parameter' },
             { status: 400 }
         );
     }
 
+    let startDate: Date | undefined;
+    if (startDateRaw !== undefined) {
+        const parsed = parseIsoDate(startDateRaw);
+        if (!parsed) {
+            return NextResponse.json(
+                { error: 'Invalid startDate parameter' },
+                { status: 400 }
+            );
+        }
+        startDate = parsed;
+    }
+
+    let endDate: Date | undefined;
+    if (endDateRaw !== undefined) {
+        const parsed = parseIsoDate(endDateRaw);
+        if (!parsed) {
+            return NextResponse.json(
+                { error: 'Invalid endDate parameter' },
+                { status: 400 }
+            );
+        }
+        endDate = parsed;
+    }
+
     if (startDate && endDate && startDate.getTime() > endDate.getTime()) {
         return NextResponse.json(
-            { error: 'startDate must be before or equal to endDate.' },
+            { error: 'startDate must be before or equal to endDate' },
             { status: 400 }
         );
     }
@@ -62,11 +81,8 @@ export const GET = withRole('admin', async (req: NextRequest) => {
     }> | null = null;
     let error: { message?: string } | null = null;
 
-    try {
-        const result = await query.order('recorded_at', { ascending: false }).limit(1000);
-        data = result.data;
-        error = result.error;
-    } catch {
+    if (error) {
+        console.error('Failed to fetch admin analytics', { code: error.code });
         return NextResponse.json(
             { error: 'Failed to fetch analytics' },
             { status: 500 }
@@ -91,7 +107,7 @@ export const GET = withRole('admin', async (req: NextRequest) => {
     }
 
     const totals: Record<string, number> = {};
-    for (const row of rows) {
+    for (const row of data ?? []) {
         const value = typeof row.metric_value === 'number' && Number.isFinite(row.metric_value)
             ? row.metric_value
             : 0;

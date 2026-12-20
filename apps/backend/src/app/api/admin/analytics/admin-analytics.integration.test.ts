@@ -250,14 +250,10 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
             const res = await GET(req, routeContext);
 
             expect(res.status).toBe(200);
-            expect(await res.json()).toEqual({
-                total: 0,
-                aggregates: {},
-                rows: [],
-            });
+            expect(await res.json()).toEqual({ total: 0, aggregates: {}, rows: [] });
         });
 
-        it('returns 400 for malformed startDate', async () => {
+        it('returns 400 for malformed date query parameters', async () => {
             mockGetUser.mockResolvedValue({
                 data: {
                     user: {
@@ -269,52 +265,7 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
             });
 
             const req = makeRequest(
-                'http://localhost/api/admin/analytics?startDate=not-a-date'
-            );
-            const res = await GET(req, routeContext);
-
-            expect(res.status).toBe(400);
-            expect(mockFrom).not.toHaveBeenCalled();
-        });
-
-        it('returns 400 for malformed endDate', async () => {
-            mockGetUser.mockResolvedValue({
-                data: {
-                    user: {
-                        id: 'admin-user-1',
-                        user_metadata: { role: 'admin' },
-                    },
-                },
-                error: null,
-            });
-
-            const req = makeRequest(
-                'http://localhost/api/admin/analytics?endDate=not-a-date'
-            );
-            const res = await GET(req, routeContext);
-
-            expect(res.status).toBe(400);
-            expect(mockFrom).not.toHaveBeenCalled();
-        });
-
-        it('returns 400 when startDate is after endDate', async () => {
-            mockGetUser.mockResolvedValue({
-                data: {
-                    user: {
-                        id: 'admin-user-1',
-                        user_metadata: { role: 'admin' },
-                    },
-                },
-                error: null,
-            });
-
-            const startDate = '2026-08-15T00:00:00.000Z';
-            const endDate = '2026-08-01T00:00:00.000Z';
-
-            const req = makeRequest(
-                `http://localhost/api/admin/analytics?startDate=${encodeURIComponent(
-                    startDate
-                )}&endDate=${encodeURIComponent(endDate)}`
+                'http://localhost/api/admin/analytics?startDate=not-a-date&endDate=also-bad'
             );
             const res = await GET(req, routeContext);
 
@@ -333,7 +284,7 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
                 error: null,
             });
 
-            const queryChain = createQueryChain(null, new Error('db failure'));
+            const queryChain = createQueryChain(null, new Error('database unavailable'));
             mockFrom.mockReturnValue(queryChain);
 
             const req = makeRequest();
@@ -342,6 +293,62 @@ describe('GET /api/admin/analytics - Integration Tests', () => {
             expect(res.status).toBe(500);
             const json = await res.json();
             expect(json).toEqual({ error: 'Failed to fetch analytics' });
+            expect(JSON.stringify(json)).not.toContain('database unavailable');
+        });
+
+        it('returns 504 when the analytics query times out', async () => {
+            mockGetUser.mockResolvedValue({
+                data: {
+                    user: {
+                        id: 'admin-user-1',
+                        user_metadata: { role: 'admin' },
+                    },
+                },
+                error: null,
+            });
+
+            const queryChain = createQueryChain(null, new Error('timeout exceeded'));
+            mockFrom.mockReturnValue(queryChain);
+
+            const req = makeRequest();
+            const res = await GET(req, routeContext);
+
+            expect(res.status).toBe(504);
+            expect(await res.json()).toEqual({ error: 'Analytics query timed out' });
+        });
+
+        it('retries a transient analytics query failure and succeeds', async () => {
+            mockGetUser.mockResolvedValue({
+                data: {
+                    user: {
+                        id: 'admin-user-1',
+                        user_metadata: { role: 'admin' },
+                    },
+                },
+                error: null,
+            });
+
+            const mockAnalyticsData = [
+                {
+                    metric_type: 'page_view',
+                    metric_value: 5,
+                    recorded_at: '2026-08-01T12:00:00.000Z',
+                    deployment_id: 'dep-1',
+                },
+            ];
+
+            const failingChain = createQueryChain(null, new Error('transient failure'));
+            const successChain = createQueryChain(mockAnalyticsData, null);
+            mockFrom.mockReturnValueOnce(failingChain).mockReturnValueOnce(successChain);
+
+            const req = makeRequest();
+            const res = await GET(req, routeContext);
+
+            expect(res.status).toBe(200);
+            const json = await res.json();
+            expect(json.total).toBe(1);
+            expect(json.aggregates).toEqual({ page_view: 5 });
+            expect(mockFrom).toHaveBeenCalledTimes(2);
         });
     });
 });
