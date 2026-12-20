@@ -20,6 +20,11 @@ describe('scope-validator', () => {
     clearScopeValidationCache();
   });
 
+  it('documents the required GitHub scope matrix as unique entries', () => {
+    expect(REQUIRED_SCOPES.length).toBeGreaterThan(0);
+    expect(new Set(REQUIRED_SCOPES).size).toBe(REQUIRED_SCOPES.length);
+  });
+
   describe('parseGrantedScopes', () => {
     it('parses a comma-separated header value', () => {
       const result = parseGrantedScopes('repo, read:user');

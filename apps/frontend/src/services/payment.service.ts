@@ -7,15 +7,96 @@ import type {
     StripeEvent,
 } from '@craft/types';
 
+export type PaymentErrorCode =
+    | 'INVALID_INPUT'
+    | 'UNAUTHORIZED'
+    | 'TIMEOUT'
+    | 'NETWORK'
+    | 'PROVIDER_ERROR';
+
+export class PaymentServiceError extends Error {
+    readonly code: PaymentErrorCode;
+    readonly retryable: boolean;
+
+    constructor(code: PaymentErrorCode, message: string, retryable = false) {
+        super(message);
+        this.name = 'PaymentServiceError';
+        this.code = code;
+        this.retryable = retryable;
+    }
+}
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+
 export class PaymentService {
+    private readonly inFlightCheckouts = new Map<string, Promise<CheckoutSession>>();
+
     /**
-     * Create a Stripe checkout session for subscription
+     * Create a Stripe checkout session for subscription.
+     *
+     * Deterministic idempotency: the same user + price + URLs always map to the
+     * same idempotency key, and concurrent calls for the same key share a single
+     * in-flight request so double clicks / retries cannot create duplicates.
      */
     async createCheckoutSession(
         userId: string,
         priceId: string,
         successUrl?: string,
         cancelUrl?: string
+    ): Promise<CheckoutSession> {
+        const normalizedUserId = typeof userId === 'string' ? userId.trim() : '';
+        const normalizedPriceId = typeof priceId === 'string' ? priceId.trim() : '';
+
+        if (!normalizedUserId) {
+            throw new PaymentServiceError('INVALID_INPUT', 'A valid user id is required');
+        }
+        if (!normalizedPriceId) {
+            throw new PaymentServiceError('INVALID_INPUT', 'A valid price id is required');
+        }
+
+        const appUrl = (process.env.NEXT_PUBLIC_APP_URL ?? '').replace(/\/+$/, '');
+        const normalizedSuccessUrl = this.normalizeUrl(
+            successUrl,
+            `${appUrl}/dashboard?session_id={CHECKOUT_SESSION_ID}`
+        );
+        const normalizedCancelUrl = this.normalizeUrl(cancelUrl, `${appUrl}/pricing`);
+
+        if (!normalizedSuccessUrl || !normalizedCancelUrl) {
+            throw new PaymentServiceError('INVALID_INPUT', 'Checkout redirect URLs are invalid');
+        }
+
+        const idempotencyKey = this.buildIdempotencyKey(
+            normalizedUserId,
+            normalizedPriceId,
+            normalizedSuccessUrl,
+            normalizedCancelUrl
+        );
+
+        const existing = this.inFlightCheckouts.get(idempotencyKey);
+        if (existing) {
+            return existing;
+        }
+
+        const promise = this.createCheckoutSessionInternal(
+            normalizedUserId,
+            normalizedPriceId,
+            normalizedSuccessUrl,
+            normalizedCancelUrl,
+            idempotencyKey
+        ).finally(() => {
+            this.inFlightCheckouts.delete(idempotencyKey);
+        });
+
+        this.inFlightCheckouts.set(idempotencyKey, promise);
+        return promise;
+    }
+
+    private async createCheckoutSessionInternal(
+        userId: string,
+        priceId: string,
+        successUrl: string,
+        cancelUrl: string,
+        idempotencyKey: string
     ): Promise<CheckoutSession> {
         const supabase = createClient();
 
@@ -35,16 +116,21 @@ export class PaymentService {
             } = await supabase.auth.getUser();
 
             if (!user?.email) {
-                throw new Error('User email not found');
+                throw new PaymentServiceError('UNAUTHORIZED', 'User email not found');
             }
 
             // Create Stripe customer
-            const customer = await stripe.customers.create({
-                email: user.email,
-                metadata: {
-                    supabase_user_id: userId,
-                },
-            });
+            const customer = await this.withTimeout(
+                stripe.customers.create(
+                    {
+                        email: user.email,
+                        metadata: {
+                            supabase_user_id: userId,
+                        },
+                    },
+                    { idempotencyKey: `${idempotencyKey}:customer` }
+                )
+            );
 
             customerId = customer.id;
 
@@ -56,27 +142,105 @@ export class PaymentService {
         }
 
         // Create checkout session
-        const session = await stripe.checkout.sessions.create({
-            customer: customerId,
-            mode: 'subscription',
-            payment_method_types: ['card'],
-            line_items: [
+        const session = await this.withTimeout(
+            stripe.checkout.sessions.create(
                 {
-                    price: priceId,
-                    quantity: 1,
+                    customer: customerId,
+                    mode: 'subscription',
+                    payment_method_types: ['card'],
+                    line_items: [
+                        {
+                            price: priceId,
+                            quantity: 1,
+                        },
+                    ],
+                    success_url: successUrl,
+                    cancel_url: cancelUrl,
+                    metadata: {
+                        user_id: userId,
+                    },
                 },
-            ],
-            success_url: successUrl ?? `${process.env.NEXT_PUBLIC_APP_URL}/dashboard?session_id={CHECKOUT_SESSION_ID}`,
-            cancel_url: cancelUrl ?? `${process.env.NEXT_PUBLIC_APP_URL}/pricing`,
-            metadata: {
-                user_id: userId,
-            },
-        });
+                { idempotencyKey }
+            )
+        );
+
+        if (!session?.id || !session.url) {
+            throw new PaymentServiceError(
+                'PROVIDER_ERROR',
+                'Checkout session could not be created'
+            );
+        }
 
         return {
             sessionId: session.id,
-            url: session.url!,
+            url: session.url,
         };
+    }
+
+    private normalizeUrl(candidate: string | undefined, fallback: string): string {
+        const raw = (candidate ?? '').trim() || fallback.trim();
+        if (!raw) {
+            return '';
+        }
+        try {
+            const parsed = new URL(raw);
+            if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+                return '';
+            }
+            return parsed.toString();
+        } catch {
+            return '';
+        }
+    }
+
+    private buildIdempotencyKey(
+        userId: string,
+        priceId: string,
+        successUrl: string,
+        cancelUrl: string
+    ): string {
+        // Deterministic, non-reversible key derived from the request shape.
+        const payload = `${userId}|${priceId}|${successUrl}|${cancelUrl}`;
+        let hash = 2166136261;
+        for (let i = 0; i < payload.length; i += 1) {
+            hash ^= payload.charCodeAt(i);
+            hash = Math.imul(hash, 16777619);
+        }
+        return `checkout_${(hash >>> 0).toString(16)}`;
+    }
+
+    private async withTimeout<T>(operation: Promise<T>): Promise<T> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+                reject(new PaymentServiceError('TIMEOUT', 'Payment provider timed out', true));
+            }, DEFAULT_TIMEOUT_MS);
+        });
+
+        try {
+            return await Promise.race([operation, timeout]);
+        } catch (error) {
+            if (error instanceof PaymentServiceError) {
+                throw error;
+            }
+            const code = (error as { code?: string })?.code;
+            if (code === 'ETIMEDOUT' || code === 'ECONNABORTED') {
+                throw new PaymentServiceError('TIMEOUT', 'Payment provider timed out', true);
+            }
+            if (
+                code === 'ECONNRESET' ||
+                code === 'ENOTFOUND' ||
+                code === 'EAI_AGAIN' ||
+                code === 'ECONNREFUSED'
+            ) {
+                throw new PaymentServiceError('NETWORK', 'Payment provider is unreachable', true);
+            }
+            throw new PaymentServiceError('PROVIDER_ERROR', 'Payment provider request failed');
+        } finally {
+            if (timer) {
+                clearTimeout(timer);
+            }
+        }
     }
 
     /**
@@ -136,7 +300,7 @@ export class PaymentService {
                 const userId = session.metadata.user_id;
 
                 if (!userId) {
-                    console.error('No user_id in session metadata');
+                    console.error('Checkout session metadata missing user reference');
                     return;
                 }
 
@@ -174,7 +338,7 @@ export class PaymentService {
                     .single();
 
                 if (!profile) {
-                    console.error('Profile not found for customer:', subscription.customer);
+                    console.error('Profile not found for subscription update');
                     return;
                 }
 
@@ -200,7 +364,7 @@ export class PaymentService {
                     .single();
 
                 if (!profile) {
-                    console.error('Profile not found for customer:', subscription.customer);
+                    console.error('Profile not found for subscription deletion');
                     return;
                 }
 
@@ -228,7 +392,7 @@ export class PaymentService {
                     .single();
 
                 if (!profile) {
-                    console.error('Profile not found for customer:', invoice.customer);
+                    console.error('Profile not found for failed invoice');
                     return;
                 }
 

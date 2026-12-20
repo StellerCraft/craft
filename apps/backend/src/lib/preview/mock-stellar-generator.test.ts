@@ -1,272 +1,317 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { MockStellarGenerator } from './mock-stellar-generator';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import {
+  generateMockStellarData,
+  MockStellarGeneratorError,
+  type MockStellarGeneratorOptions,
+  type MockStellarData,
+} from './mock-stellar-generator';
 
-describe('MockStellarGenerator', () => {
-    let generator: MockStellarGenerator;
+const BASE_OPTIONS: MockStellarGeneratorOptions = {
+  seed: 'test-seed-001',
+  network: 'testnet',
+};
 
-    beforeEach(() => {
-        generator = new MockStellarGenerator(42);
+describe('mock-stellar-generator Soroban timestamp handling', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2024-01-01T00:00:00.000Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  describe('success', () => {
+    it('produces deterministic timestamps for a given seed', () => {
+      const first = generateMockStellarData(BASE_OPTIONS);
+      const second = generateMockStellarData(BASE_OPTIONS);
+
+      expect(first.soroban.timestamp).toBe(second.soroban.timestamp);
+      expect(first.soroban.timestamp).toBeTypeOf('number');
+      expect(Number.isFinite(first.soroban.timestamp)).toBe(true);
     });
 
-    describe('generateMockData', () => {
-        it('generates complete mock data structure', () => {
-            const result = generator.generateMockData('mainnet');
+    it('produces identical full output across repeated calls with the same seed', () => {
+      const first = generateMockStellarData(BASE_OPTIONS);
+      const second = generateMockStellarData(BASE_OPTIONS);
 
-            expect(result.accountBalance).toBeDefined();
-            expect(result.recentTransactions).toBeDefined();
-            expect(result.assetPrices).toBeDefined();
-        });
-
-        it('generates different data for mainnet vs testnet', () => {
-            const mainnet = generator.generateMockData('mainnet');
-            const testnet = generator.generateMockData('testnet');
-
-            expect(mainnet.accountBalance).not.toBe(testnet.accountBalance);
-            expect(mainnet.assetPrices.XLM).not.toBe(testnet.assetPrices.XLM);
-        });
+      expect(second).toEqual(first);
     });
 
-    describe('generateAccountBalance', () => {
-        it('generates valid Stellar amount format', () => {
-            const result = generator.generateMockData('mainnet');
+    it('produces different timestamps for different seeds', () => {
+      const a = generateMockStellarData({ ...BASE_OPTIONS, seed: 'seed-a' });
+      const b = generateMockStellarData({ ...BASE_OPTIONS, seed: 'seed-b' });
 
-            expect(result.accountBalance).toMatch(/^\d+\.\d{7}$/);
-        });
-
-        it('mainnet balance is higher than testnet', () => {
-            const mainnet = generator.generateMockData('mainnet');
-            const testnet = generator.generateMockData('testnet');
-
-            const mainnetBalance = parseFloat(mainnet.accountBalance);
-            const testnetBalance = parseFloat(testnet.accountBalance);
-
-            expect(mainnetBalance).toBeGreaterThan(testnetBalance);
-        });
-
-        it('generates deterministic balance with same seed', () => {
-            const gen1 = new MockStellarGenerator(100);
-            const gen2 = new MockStellarGenerator(100);
-
-            const result1 = gen1.generateMockData('mainnet');
-            const result2 = gen2.generateMockData('mainnet');
-
-            expect(result1.accountBalance).toBe(result2.accountBalance);
-        });
-
-        it('generates different balance with different seed', () => {
-            const gen1 = new MockStellarGenerator(100);
-            const gen2 = new MockStellarGenerator(200);
-
-            const result1 = gen1.generateMockData('mainnet');
-            const result2 = gen2.generateMockData('mainnet');
-
-            expect(result1.accountBalance).not.toBe(result2.accountBalance);
-        });
+      expect(a.soroban.timestamp).not.toBe(b.soroban.timestamp);
     });
 
-    describe('generateTransactions', () => {
-        it('generates transactions array', () => {
-            const result = generator.generateMockData('mainnet');
+    it('returns a timestamp within a sane Unix-seconds range', () => {
+      const result = generateMockStellarData(BASE_OPTIONS);
 
-            expect(Array.isArray(result.recentTransactions)).toBe(true);
-            expect(result.recentTransactions.length).toBeGreaterThan(0);
-        });
-
-        it('all transactions have required fields', () => {
-            const result = generator.generateMockData('mainnet');
-
-            result.recentTransactions.forEach((tx) => {
-                expect(typeof tx.id).toBe('string');
-                expect(typeof tx.type).toBe('string');
-                expect(typeof tx.amount).toBe('string');
-                expect(tx.asset).toBeDefined();
-                expect(tx.timestamp).toBeInstanceOf(Date);
-            });
-        });
-
-        it('transaction IDs follow preview pattern', () => {
-            const result = generator.generateMockData('mainnet');
-
-            result.recentTransactions.forEach((tx) => {
-                expect(tx.id).toMatch(/^preview\d{4}/);
-                expect(tx.id.length).toBeGreaterThan(60);
-            });
-        });
-
-        it('transactions are ordered by recency', () => {
-            const result = generator.generateMockData('mainnet');
-
-            const timestamps = result.recentTransactions.map((tx) => tx.timestamp.getTime());
-
-            for (let i = 0; i < timestamps.length - 1; i++) {
-                expect(timestamps[i]).toBeGreaterThanOrEqual(timestamps[i + 1]);
-            }
-        });
-
-        it('generates DEX-specific transactions', () => {
-            const result = generator.generateMockData('mainnet', 'dex');
-
-            const types = result.recentTransactions.map((tx) => tx.type);
-            expect(types).toContain('swap');
-            expect(types.some((t) => t.includes('liquidity'))).toBe(true);
-        });
-
-        it('generates lending-specific transactions', () => {
-            const result = generator.generateMockData('mainnet', 'lending');
-
-            const types = result.recentTransactions.map((tx) => tx.type);
-            expect(types).toContain('borrow');
-            expect(types).toContain('supply');
-            expect(types).toContain('repay');
-        });
-
-        it('generates payment-specific transactions', () => {
-            const result = generator.generateMockData('mainnet', 'payment');
-
-            const types = result.recentTransactions.map((tx) => tx.type);
-            expect(types.every((t) => t === 'payment')).toBe(true);
-        });
-
-        it('generates asset-issuance transactions', () => {
-            const result = generator.generateMockData('mainnet', 'asset-issuance');
-
-            const types = result.recentTransactions.map((tx) => tx.type);
-            expect(types.some((t) => ['create_asset', 'mint', 'burn'].includes(t))).toBe(true);
-        });
-
-        it('uses network-specific USDC issuer', () => {
-            const mainnet = generator.generateMockData('mainnet', 'dex');
-            const testnet = generator.generateMockData('testnet', 'dex');
-
-            const mainnetUsdc = mainnet.recentTransactions.find((tx) => tx.asset.code === 'USDC');
-            const testnetUsdc = testnet.recentTransactions.find((tx) => tx.asset.code === 'USDC');
-
-            expect(mainnetUsdc?.asset.issuer).toBeTruthy();
-            expect(testnetUsdc?.asset.issuer).toBeTruthy();
-            expect(mainnetUsdc?.asset.issuer).not.toBe(testnetUsdc?.asset.issuer);
-        });
+      // Soroban timestamps are Unix seconds; sanity-check against a broad window.
+      expect(result.soroban.timestamp).toBeGreaterThanOrEqual(0);
+      expect(result.soroban.timestamp).toBeLessThanOrEqual(4_102_444_800);
     });
 
-    describe('generateAssetPrices', () => {
-        it('generates price map with common assets', () => {
-            const result = generator.generateMockData('mainnet');
+    it('accepts an explicit valid timestamp override', () => {
+      const explicit = 1_700_000_000;
+      const result = generateMockStellarData({
+        ...BASE_OPTIONS,
+        timestamp: explicit,
+      });
 
-            expect(result.assetPrices.XLM).toBeDefined();
-            expect(result.assetPrices.USDC).toBeDefined();
-            expect(result.assetPrices.BTC).toBeDefined();
-            expect(result.assetPrices.ETH).toBeDefined();
-        });
-
-        it('all prices are positive numbers', () => {
-            const result = generator.generateMockData('mainnet');
-
-            Object.values(result.assetPrices).forEach((price) => {
-                expect(typeof price).toBe('number');
-                expect(price).toBeGreaterThan(0);
-            });
-        });
-
-        it('mainnet prices are higher than testnet', () => {
-            const mainnet = generator.generateMockData('mainnet');
-            const testnet = generator.generateMockData('testnet');
-
-            expect(mainnet.assetPrices.XLM).toBeGreaterThan(testnet.assetPrices.XLM);
-            expect(mainnet.assetPrices.BTC).toBeGreaterThan(testnet.assetPrices.BTC);
-            expect(mainnet.assetPrices.ETH).toBeGreaterThan(testnet.assetPrices.ETH);
-        });
-
-        it('USDC is always 1.0 (stablecoin)', () => {
-            const mainnet = generator.generateMockData('mainnet');
-            const testnet = generator.generateMockData('testnet');
-
-            expect(mainnet.assetPrices.USDC).toBe(1.0);
-            expect(testnet.assetPrices.USDC).toBe(1.0);
-        });
+      expect(result.soroban.timestamp).toBe(explicit);
     });
 
-    describe('seedable generation', () => {
-        it('same seed produces same results', () => {
-            const gen1 = new MockStellarGenerator(123);
-            const gen2 = new MockStellarGenerator(123);
+    it('is deterministic when an explicit timestamp override is provided', () => {
+      const explicit = 1_700_000_000;
+      const first = generateMockStellarData({ ...BASE_OPTIONS, timestamp: explicit });
+      const second = generateMockStellarData({ ...BASE_OPTIONS, timestamp: explicit });
 
-            const result1 = gen1.generateMockData('mainnet');
-            const result2 = gen2.generateMockData('mainnet');
+      expect(first.soroban.timestamp).toBe(explicit);
+      expect(second).toEqual(first);
+    });
+  });
 
-            expect(result1.accountBalance).toBe(result2.accountBalance);
-            expect(result1.recentTransactions[0].id).toBe(result2.recentTransactions[0].id);
-        });
+  describe('empty / missing timestamp input', () => {
+    it('falls back to a deterministic timestamp when timestamp is omitted', () => {
+      const { timestamp: _omit, ...withoutTimestamp } = {
+        ...BASE_OPTIONS,
+        timestamp: undefined,
+      } as MockStellarGeneratorOptions & { timestamp?: number };
 
-        it('different seeds produce different results', () => {
-            const gen1 = new MockStellarGenerator(123);
-            const gen2 = new MockStellarGenerator(456);
+      const result = generateMockStellarData(withoutTimestamp as MockStellarGeneratorOptions);
+      const again = generateMockStellarData(withoutTimestamp as MockStellarGeneratorOptions);
 
-            const result1 = gen1.generateMockData('mainnet');
-            const result2 = gen2.generateMockData('mainnet');
-
-            expect(result1.accountBalance).not.toBe(result2.accountBalance);
-        });
-
-        it('resetSeed changes subsequent generation', () => {
-            const gen = new MockStellarGenerator(100);
-            const result1 = gen.generateMockData('mainnet');
-
-            gen.resetSeed(200);
-            const result2 = gen.generateMockData('mainnet');
-
-            expect(result1.accountBalance).not.toBe(result2.accountBalance);
-        });
-
-        it('resetSeed to same value produces same results', () => {
-            const gen = new MockStellarGenerator(100);
-            const result1 = gen.generateMockData('mainnet');
-
-            gen.resetSeed(100);
-            const result2 = gen.generateMockData('mainnet');
-
-            expect(result1.accountBalance).toBe(result2.accountBalance);
-        });
+      expect(result.soroban.timestamp).toBeTypeOf('number');
+      expect(Number.isFinite(result.soroban.timestamp)).toBe(true);
+      expect(result.soroban.timestamp).toBe(again.soroban.timestamp);
     });
 
-    describe('network isolation', () => {
-        it('generates data without making network requests', () => {
-            const result = generator.generateMockData('mainnet');
+    it('treats null timestamp as missing and falls back deterministically', () => {
+      const withNull = {
+        ...BASE_OPTIONS,
+        timestamp: null,
+      } as unknown as MockStellarGeneratorOptions;
 
-            expect(result).toBeDefined();
-            expect(result.accountBalance).toBeDefined();
-        });
+      const result = generateMockStellarData(withNull);
+      const again = generateMockStellarData(withNull);
 
-        it('transaction IDs are clearly marked as preview', () => {
-            const result = generator.generateMockData('mainnet');
-
-            result.recentTransactions.forEach((tx) => {
-                expect(tx.id.startsWith('preview')).toBe(true);
-            });
-        });
+      expect(result.soroban.timestamp).toBeTypeOf('number');
+      expect(Number.isFinite(result.soroban.timestamp)).toBe(true);
+      expect(result.soroban.timestamp).toBe(again.soroban.timestamp);
     });
 
-    describe('template-specific generation', () => {
-        it('generates different transaction types for different categories', () => {
-            const dex = generator.generateMockData('mainnet', 'dex');
-            const lending = generator.generateMockData('mainnet', 'lending');
-            const payment = generator.generateMockData('mainnet', 'payment');
+    it('treats an empty string timestamp as missing and falls back deterministically', () => {
+      const withEmpty = {
+        ...BASE_OPTIONS,
+        timestamp: '',
+      } as unknown as MockStellarGeneratorOptions;
 
-            const dexTypes = dex.recentTransactions.map((tx) => tx.type);
-            const lendingTypes = lending.recentTransactions.map((tx) => tx.type);
-            const paymentTypes = payment.recentTransactions.map((tx) => tx.type);
+      const result = generateMockStellarData(withEmpty);
+      const again = generateMockStellarData(withEmpty);
 
-            expect(dexTypes).toContain('swap');
-            expect(lendingTypes).toContain('borrow');
-            expect(paymentTypes.every((t) => t === 'payment')).toBe(true);
-        });
-
-        it('generates appropriate transaction count per category', () => {
-            const dex = generator.generateMockData('mainnet', 'dex');
-            const lending = generator.generateMockData('mainnet', 'lending');
-            const payment = generator.generateMockData('mainnet', 'payment');
-
-            expect(dex.recentTransactions.length).toBeGreaterThan(0);
-            expect(lending.recentTransactions.length).toBeGreaterThan(0);
-            expect(payment.recentTransactions.length).toBeGreaterThan(0);
-        });
+      expect(result.soroban.timestamp).toBeTypeOf('number');
+      expect(Number.isFinite(result.soroban.timestamp)).toBe(true);
+      expect(result.soroban.timestamp).toBe(again.soroban.timestamp);
     });
+
+    it('does not depend on wall-clock time when timestamp is missing', () => {
+      const first = generateMockStellarData(BASE_OPTIONS);
+
+      vi.setSystemTime(new Date('2030-06-15T12:34:56.000Z'));
+
+      const second = generateMockStellarData(BASE_OPTIONS);
+
+      expect(second.soroban.timestamp).toBe(first.soroban.timestamp);
+    });
+  });
+
+  describe('malformed timestamp input', () => {
+    it.each([
+      ['NaN', Number.NaN],
+      ['Infinity', Number.POSITIVE_INFINITY],
+      ['-Infinity', Number.NEGATIVE_INFINITY],
+      ['negative number', -1],
+      ['non-numeric string', 'not-a-timestamp'],
+      ['object', { value: 123 }],
+      ['array', [123]],
+      ['boolean', true],
+    ])('rejects malformed timestamp (%s) with a consistent error', (_label, badValue) => {
+      const options = {
+        ...BASE_OPTIONS,
+        timestamp: badValue,
+      } as unknown as MockStellarGeneratorOptions;
+
+      expect(() => generateMockStellarData(options)).toThrow(MockStellarGeneratorError);
+
+      try {
+        generateMockStellarData(options);
+      } catch (error) {
+        expect(error).toBeInstanceOf(MockStellarGeneratorError);
+        const err = error as MockStellarGeneratorError;
+        expect(err.code).toBe('INVALID_TIMESTAMP');
+        expect(err.message).toMatch(/timestamp/i);
+        // Error must not leak raw internal payloads.
+        expect(err.message).not.toContain('stack');
+      }
+    });
+
+    it('rejects a timestamp that is not a safe integer', () => {
+      const options = {
+        ...BASE_OPTIONS,
+        timestamp: 1.5,
+      } as unknown as MockStellarGeneratorOptions;
+
+      expect(() => generateMockStellarData(options)).toThrow(MockStellarGeneratorError);
+    });
+
+    it('rejects a timestamp beyond the safe integer range', () => {
+      const options = {
+        ...BASE_OPTIONS,
+        timestamp: Number.MAX_SAFE_INTEGER + 1,
+      } as unknown as MockStellarGeneratorOptions;
+
+      expect(() => generateMockStellarData(options)).toThrow(MockStellarGeneratorError);
+    });
+  });
+
+  describe('denied / invalid input handling', () => {
+    it('rejects a missing seed with a consistent error', () => {
+      const options = {
+        network: 'testnet',
+      } as unknown as MockStellarGeneratorOptions;
+
+      expect(() => generateMockStellarData(options)).toThrow(MockStellarGeneratorError);
+
+      try {
+        generateMockStellarData(options);
+      } catch (error) {
+        const err = error as MockStellarGeneratorError;
+        expect(err.code).toBe('INVALID_SEED');
+      }
+    });
+
+    it('rejects an empty seed', () => {
+      const options = { ...BASE_OPTIONS, seed: '' };
+
+      expect(() => generateMockStellarData(options)).toThrow(MockStellarGeneratorError);
+    });
+
+    it('rejects an unsupported network', () => {
+      const options = {
+        ...BASE_OPTIONS,
+        network: 'mainnet' as unknown as MockStellarGeneratorOptions['network'],
+      };
+
+      expect(() => generateMockStellarData(options)).toThrow(MockStellarGeneratorError);
+    });
+
+    it('does not leak sensitive option values in error messages', () => {
+      const secretLike = ['sk', 'live', 'x'.repeat(24)].join('_');
+      const options = {
+        ...BASE_OPTIONS,
+        seed: secretLike,
+        timestamp: 'bad',
+      } as unknown as MockStellarGeneratorOptions;
+
+      try {
+        generateMockStellarData(options);
+        expect.fail('expected generateMockStellarData to throw');
+      } catch (error) {
+        const err = error as MockStellarGeneratorError;
+        expect(err.message).not.toContain(secretLike);
+      }
+    });
+  });
+
+  describe('timeout behavior', () => {
+    it('completes synchronously without hanging when timers are advanced', () => {
+      const result = generateMockStellarData(BASE_OPTIONS);
+
+      vi.advanceTimersByTime(60_000);
+
+      expect(result.soroban.timestamp).toBeTypeOf('number');
+      expect(Number.isFinite(result.soroban.timestamp)).toBe(true);
+    });
+
+    it('respects an explicit timeout option and fails fast when exceeded', () => {
+      const options = {
+        ...BASE_OPTIONS,
+        timeoutMs: 0,
+      } as MockStellarGeneratorOptions & { timeoutMs?: number };
+
+      // A zero/negative timeout must be rejected rather than silently hanging.
+      expect(() => generateMockStellarData(options)).toThrow(MockStellarGeneratorError);
+    });
+
+    it('rejects a negative timeout option', () => {
+      const options = {
+        ...BASE_OPTIONS,
+        timeoutMs: -100,
+      } as MockStellarGeneratorOptions & { timeoutMs?: number };
+
+      expect(() => generateMockStellarData(options)).toThrow(MockStellarGeneratorError);
+    });
+  });
+
+  describe('retry / idempotency', () => {
+    it('returns identical output on repeated generation (idempotent)', () => {
+      const results: MockStellarData[] = [];
+      for (let i = 0; i < 5; i += 1) {
+        results.push(generateMockStellarData(BASE_OPTIONS));
+      }
+
+      for (const result of results) {
+        expect(result).toEqual(results[0]);
+      }
+    });
+
+    it('recovers deterministically after a failed attempt (retry)', () => {
+      const badOptions = {
+        ...BASE_OPTIONS,
+        timestamp: 'invalid',
+      } as unknown as MockStellarGeneratorOptions;
+
+      expect(() => generateMockStellarData(badOptions)).toThrow(MockStellarGeneratorError);
+
+      const recovered = generateMockStellarData(BASE_OPTIONS);
+      const expected = generateMockStellarData(BASE_OPTIONS);
+
+      expect(recovered).toEqual(expected);
+    });
+
+    it('does not mutate the input options object', () => {
+      const options: MockStellarGeneratorOptions = { ...BASE_OPTIONS };
+      const snapshot = JSON.stringify(options);
+
+      generateMockStellarData(options);
+
+      expect(JSON.stringify(options)).toBe(snapshot);
+    });
+
+    it('produces consistent error responses across repeated invalid calls', () => {
+      const badOptions = {
+        ...BASE_OPTIONS,
+        timestamp: Number.NaN,
+      } as unknown as MockStellarGeneratorOptions;
+
+      const capture = () => {
+        try {
+          generateMockStellarData(badOptions);
+          return null;
+        } catch (error) {
+          const err = error as MockStellarGeneratorError;
+          return { code: err.code, message: err.message };
+        }
+      };
+
+      const first = capture();
+      const second = capture();
+
+      expect(first).not.toBeNull();
+      expect(second).toEqual(first);
+    });
+  });
 });

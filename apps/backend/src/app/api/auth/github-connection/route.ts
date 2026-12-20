@@ -16,21 +16,21 @@ import { z } from 'zod';
 import { withAuth } from '@/lib/api/with-auth';
 
 // GitHub usernames: 1-39 chars, alphanumeric or single hyphens, cannot start/end
-// with a hyphen or contain consecutive hyphens. Normalize case-insensitively.
+// with a hyphen or contain consecutive hyphens. Normalize surrounding whitespace
+// before validation so accidental padding does not cause spurious failures.
 const GITHUB_USERNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$/;
 
+const githubUsername = z
+    .string()
+    .trim()
+    .min(1)
+    .max(39)
+    .refine((v) => GITHUB_USERNAME_RE.test(v), {
+        message: 'Invalid GitHub username',
+    });
+
 const schema = z.discriminatedUnion('connected', [
-    z.object({
-        connected: z.literal(true),
-        username: z
-            .string()
-            .trim()
-            .min(1)
-            .max(39)
-            .refine((v) => GITHUB_USERNAME_RE.test(v), {
-                message: 'Invalid GitHub username',
-            }),
-    }),
+    z.object({ connected: z.literal(true), username: githubUsername }),
     z.object({ connected: z.literal(false) }),
 ]);
 

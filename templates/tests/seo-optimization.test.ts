@@ -479,3 +479,35 @@ describe('Custom-domain SEO metadata — default → custom transition', () => {
     }
   });
 });
+
+// Template metadata regression matrix (#1650): all independently configured
+// metadata surfaces must stay aligned with their template's canonical values.
+describe('Template SEO regression matrix', () => {
+  it.each(TEMPLATE_NAMES)('%s: metadata remains unique, complete, and serializable', (name) => {
+    const meta = TEMPLATE_META[name];
+    const seo = generateSeoMetadata(name, CUSTOM_DOMAIN_FIXTURES[name]);
+
+    expect(meta.title.trim()).toBe(meta.title);
+    expect(meta.description.trim()).toBe(meta.description);
+    expect(meta.category).toMatch(/^[a-z]+$/);
+    expect(seo.openGraph['og:title']).toBe(meta.title);
+    expect(seo.openGraph['og:site_name']).toBe(meta.title);
+    expect(seo.sitemap.map(({ loc }) => new URL(loc).pathname)).toEqual([...SITEMAP_PATHS]);
+    expect(() => JSON.stringify({ meta, seo })).not.toThrow();
+  });
+
+  it('does not emit duplicate absolute URLs or duplicate sitemap paths', () => {
+    for (const name of TEMPLATE_NAMES) {
+      const seo = generateSeoMetadata(name, CUSTOM_DOMAIN_FIXTURES[name]);
+      const urls = allAbsoluteUrls(seo);
+      expect(new Set(urls).size).toBe(urls.length);
+      expect(new Set(seo.sitemap.map(({ loc }) => new URL(loc).pathname)).size).toBe(seo.sitemap.length);
+    }
+  });
+
+  it('rejects an empty custom domain by using the configured default hostname', () => {
+    const fixture = CUSTOM_DOMAIN_FIXTURES['stellar-dex'];
+    const seo = generateSeoMetadata('stellar-dex', { ...fixture, customDomain: '  ' });
+    expect(new URL(seo.canonical).host).toBe(fixture.defaultSubdomain);
+  });
+});

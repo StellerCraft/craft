@@ -100,12 +100,10 @@ function PasswordInput({ disabled }: { disabled: boolean }) {
     );
 }
 
-export default function SignInForm() {
-    const [state, formAction] = useFormState(signInAction, initialState);
-    const { pending } = { pending: false }; // For field-level usage outside FormStatus context
-
+function FormFields() {
+    const { pending } = useFormStatus();
     return (
-        <form action={formAction} noValidate className="space-y-4">
+        <>
             <div>
                 <label htmlFor="email" className="block text-sm font-medium text-on-surface mb-1">
                     Email address
@@ -117,6 +115,7 @@ export default function SignInForm() {
                     autoComplete="email"
                     required
                     aria-required="true"
+                    disabled={pending}
                     placeholder="you@company.com"
                     className="w-full rounded-lg border border-outline-variant bg-surface-container-lowest
                                px-3 py-2 text-sm text-on-surface shadow-sm
@@ -126,7 +125,17 @@ export default function SignInForm() {
                 />
             </div>
 
-            <PasswordInput disabled={false} />
+            <PasswordInput disabled={pending} />
+        </>
+    );
+}
+
+export default function SignInForm() {
+    const [state, formAction] = useFormState(signInAction, initialState);
+
+    return (
+        <form action={formAction} noValidate className="space-y-4">
+            <FormFields />
 
             {state.status === 'error' && (
                 <div role="alert" className="rounded-lg bg-error-container/50 border border-error/20 px-3 py-2">

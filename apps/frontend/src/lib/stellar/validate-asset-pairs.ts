@@ -57,6 +57,15 @@ function validateAsset(
                 code: 'ASSET_NATIVE_HAS_ISSUER',
             });
         }
+        // The native asset is always XLM; any other code would make the pair
+        // identity (keyed as 'native') disagree with the declared code.
+        if (code !== undefined && code !== null && code !== 'XLM') {
+            errors.push({
+                field: `${fieldPrefix}.code`,
+                message: 'Native asset code must be XLM',
+                code: 'ASSET_NATIVE_INVALID_CODE',
+            });
+        }
         return errors;
     }
 
