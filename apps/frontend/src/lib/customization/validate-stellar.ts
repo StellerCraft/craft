@@ -68,10 +68,26 @@ const stellarAssetSchema = z
         }
     });
 
-const assetPairSchema = z.object({
-    base: stellarAssetSchema,
-    counter: stellarAssetSchema,
-});
+/** Identity key for an asset; all native assets share one key. */
+function assetIdentity(asset: { type: string; code: string; issuer?: string }): string {
+    return asset.type === 'native' ? 'native' : `${asset.code}:${asset.issuer ?? ''}`;
+}
+
+const assetPairSchema = z
+    .object({
+        base: stellarAssetSchema,
+        counter: stellarAssetSchema,
+    })
+    .superRefine((pair, ctx) => {
+        // Mirrors the backend validator: a pair must not trade an asset against itself.
+        if (assetIdentity(pair.base) === assetIdentity(pair.counter)) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'Asset pair base and counter must be different assets',
+                path: [],
+            });
+        }
+    });
 
 /**
  * Full Stellar configuration schema.

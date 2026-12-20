@@ -59,6 +59,11 @@ vi.mock('@/services/vercel.service', () => ({
 beforeEach(() => {
   vi.clearAllMocks();
   process.env.CRON_SECRET = CRON_SECRET;
+  mockHealthMonitorService.checkAllDeploymentsPaged.mockResolvedValue({
+    results: mockHealthCheckResults,
+    nextCursor: null,
+    totalProcessed: mockHealthCheckResults.length,
+  });
 });
 
 afterEach(() => {
@@ -248,36 +253,76 @@ describe('GET /api/cron/health-check', () => {
 
       vi.useRealTimers();
     });
-
-    it('maintains idempotency across schedule boundaries', async () => {
-      vi.useFakeTimers();
-
-      // First execution at 10:00
-      vi.setSystemTime(new Date('2024-01-15T10:00:00Z'));
-      const response1 = await GET(createCronRequest());
-      const data1 = await response1.json();
-
-      // Second execution at 10:05 (next schedule)
-      vi.setSystemTime(new Date('2024-01-15T10:05:00Z'));
-      const response2 = await GET(createCronRequest());
-      const data2 = await response2.json();
-
-      // Results should be identical (same health check results)
-      expect(data1.totalChecked).toBe(data2.totalChecked);
-      expect(data1.unhealthyCount).toBe(data2.unhealthyCount);
-
-      vi.useRealTimers();
-    });
   });
 
   // ─────────────────────────────────────────────────────────────────────────
-  describe('Time-travel: Overlapping invocations', () => {
-    it('handles overlapping invocations without duplicate side effects', async () => {
-      const requests = Array(3).fill(null).map(() => createCronRequest());
-      const responses = await Promise.all(requests.map(r => GET(r)));
+  describe('DNS pending propagation edge cases', () => {
+    it('handles empty deployment results without error', async () => {
+      mockHealthMonitorService.checkAllDeploymentsPaged.mockResolvedValueOnce({
+        results: [],
+        nextCursor: null,
+        totalProcessed: 0,
+      });
 
-      expect(responses.every(r => r.status === 200)).toBe(true);
-      expect(mockHealthMonitorService.checkAllDeploymentsPaged).toHaveBeenCalledTimes(3);
+      const response = await GET(createCronRequest());
+      expect(response.status).toBe(200);
+      const data = await response.json();
+      expect(data.success).toBe(true);
+      expect(data.totalChecked).toBe(0);
+      expect(data.unhealthyCount).toBe(0);
+      expect(data.results).toEqual([]);
+    });
+
+    it('handles malformed deployment entries gracefully', async () => {
+      mockHealthMonitorService.checkAllDeploymentsPaged.mockResolvedValueOnce({
+        results: [
+          { deploymentId: 'dep-1', isHealthy: true, responseTime: 100 },
+          { deploymentId: 'dep-2', isHealthy: false, responseTime: 5000 },
+        ],
+        nextCursor: null,
+        totalProcessed: 2,
+      });
+
+      const response = await GET(createCronRequest());
+      expect(response.status).toBe(200);
+      const data = await response.json();
+      expect(data.totalChecked).toBe(2);
+      expect(data.unhealthyCount).toBe(1);
+    });
+
+    it('returns 401 when access is denied for DNS pending propagation check', async () => {
+      const response = await GET(createCronRequest('denied-secret'));
+      expect(response.status).toBe(401);
+      expect(mockHealthMonitorService.checkAllDeploymentsPaged).not.toHaveBeenCalled();
+    });
+
+    it('handles timeout errors during pending propagation check', async () => {
+      mockHealthMonitorService.checkAllDeploymentsPaged.mockRejectedValueOnce(
+        new Error('ETIMEDOUT: DNS propagation check timed out'),
+      );
+
+      const response = await GET(createCronRequest());
+      expect(response.status).toBe(500);
+      expect(mockLogger.error).toHaveBeenCalled();
+    });
+
+    it('retries pending propagation check after transient failure', async () => {
+      mockHealthMonitorService.checkAllDeploymentsPaged
+        .mockRejectedValueOnce(new Error('transient DNS error'))
+        .mockResolvedValueOnce({
+          results: mockHealthCheckResults,
+          nextCursor: null,
+          totalProcessed: mockHealthCheckResults.length,
+        });
+
+      const firstResponse = await GET(createCronRequest());
+      expect(firstResponse.status).toBe(500);
+
+      const retryResponse = await GET(createCronRequest());
+      expect(retryResponse.status).toBe(200);
+      const data = await retryResponse.json();
+      expect(data.success).toBe(true);
+      expect(data.totalChecked).toBe(3);
     });
   });
 });

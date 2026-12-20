@@ -15,6 +15,10 @@ export type Region = (typeof SUPPORTED_REGIONS)[number];
 const EU_WEST_COUNTRIES = ['GB', 'FR', 'DE', 'IE', 'NL', 'BE', 'IT', 'ES'];
 const AP_SOUTHEAST_COUNTRIES = ['SG', 'AU', 'JP', 'KR', 'IN', 'NZ', 'HK'];
 
+const MAX_TZ_HEADER_LENGTH = 64;
+const EU_WEST_TZ_PATTERN = /^Europe\/[A-Za-z_-]+$/;
+const AP_SOUTHEAST_TZ_PATTERN = /^(Asia|Australia)\/[A-Za-z_-]+(\/[A-Za-z_-]+)?$/;
+
 export interface RegionalEndpointConfig {
   baseUrl: string;
   supabaseUrl: string;
@@ -59,9 +63,14 @@ export function detectRegionFromRequest(req: Request): string {
     if (AP_SOUTHEAST_COUNTRIES.includes(cfCountry)) return 'ap-southeast';
   }
 
+  // x-timezone is client-supplied, so only well-formed IANA zone names are
+  // honored. Bare prefix matching would let values such as "GMT+8" or
+  // "EuropeEvil" steer routing.
   const tzHeader = req.headers.get('x-timezone') || '';
-  if (tzHeader.startsWith('Europe') || tzHeader.startsWith('GMT')) return 'eu-west';
-  if (tzHeader.startsWith('Asia') || tzHeader.startsWith('Australia')) return 'ap-southeast';
+  if (tzHeader.length <= MAX_TZ_HEADER_LENGTH) {
+    if (tzHeader === 'GMT' || EU_WEST_TZ_PATTERN.test(tzHeader)) return 'eu-west';
+    if (AP_SOUTHEAST_TZ_PATTERN.test(tzHeader)) return 'ap-southeast';
+  }
 
   return 'us-east';
 }

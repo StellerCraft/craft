@@ -14,6 +14,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { readFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
+import ts from 'typescript';
 import { generateBrandingCss } from '../../apps/frontend/src/lib/branding/branding-replacer';
 import type { BrandingConfig } from '../../packages/types/src/customization';
 
@@ -175,14 +176,55 @@ function auditKeyboardNavigation(source: string): KeyboardAuditResult {
 /** Check semantic HTML for screen reader compatibility */
 function auditScreenReaderCompatibility(source: string): string[] {
   const issues: string[] = [];
+  const sourceFile = ts.createSourceFile(
+    'template.tsx',
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let mainLandmarkCount = 0;
+  let hasNavigationLandmark = false;
+  let hasHeading = false;
 
-  if (!source.includes('<main') && !source.includes('role="main"')) {
-    issues.push('Missing <main> landmark or role="main"');
+  function visit(node: ts.Node): void {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const tagName = ts.isIdentifier(node.tagName) ? node.tagName.text : '';
+      const roleAttribute = node.attributes.properties.find(
+        (attribute): attribute is ts.JsxAttribute =>
+          ts.isJsxAttribute(attribute) &&
+          ts.isIdentifier(attribute.name) &&
+          attribute.name.text === 'role',
+      );
+      const roleValue = roleAttribute?.initializer && ts.isStringLiteral(roleAttribute.initializer)
+        ? roleAttribute.initializer.text.trim().split(/\s+/)[0]
+        : '';
+
+      if (tagName === 'main' || roleValue === 'main') {
+        mainLandmarkCount += 1;
+      }
+      if (tagName === 'nav' || roleValue === 'navigation') {
+        hasNavigationLandmark = true;
+      }
+      if (/^h[1-6]$/.test(tagName)) {
+        hasHeading = true;
+      }
+    }
+
+    ts.forEachChild(node, visit);
   }
-  if (!source.includes('<nav') && !source.includes('role="navigation"')) {
+
+  visit(sourceFile);
+
+  if (mainLandmarkCount === 0) {
+    issues.push('Missing <main> landmark or role="main"');
+  } else if (mainLandmarkCount > 1) {
+    issues.push('Multiple main landmarks found; only one is allowed');
+  }
+  if (!hasNavigationLandmark) {
     issues.push('Missing <nav> landmark or role="navigation"');
   }
-  if (!/<h[1-6]/.test(source)) {
+  if (!hasHeading) {
     issues.push('No heading elements found — screen readers rely on heading hierarchy');
   }
   if (source.includes('<div onClick') && !source.includes('role=')) {
@@ -385,9 +427,27 @@ describe('Accessibility Audit — WCAG 2.1 AA', () => {
     });
 
     it('accepts role="main" as main landmark alternative', () => {
-      const source = '<div role="main"><h1>Title</h1></div>';
+      const source = '<div role="main"><div role="navigation"><h1>Title</h1></div></div>';
       const issues = auditScreenReaderCompatibility(source);
       expect(issues.some((i) => i.includes('<main>'))).toBe(false);
+      expect(issues.some((i) => i.includes('<nav>'))).toBe(false);
+    });
+
+    it('does not treat similarly named tags or comment examples as landmarks', () => {
+      const source = `
+        // <main><nav></nav>
+        const example = '<main><nav></nav>';
+        const Page = () => <mainland><navigation><h1>Title</h1></navigation></mainland>;
+      `;
+      const issues = auditScreenReaderCompatibility(source);
+      expect(issues.some((i) => i.includes('<main>'))).toBe(true);
+      expect(issues.some((i) => i.includes('<nav>'))).toBe(true);
+    });
+
+    it('flags multiple main landmarks', () => {
+      const source = '<main><h1>First</h1></main><main><h2>Second</h2></main>';
+      const issues = auditScreenReaderCompatibility(source);
+      expect(issues).toContain('Multiple main landmarks found; only one is allowed');
     });
 
     it('flags missing heading elements', () => {
@@ -436,6 +496,14 @@ describe('Accessibility Audit — WCAG 2.1 AA', () => {
   // ── Full Report ─────────────────────────────────────────────────────────────
 
   describe('Accessibility report generation', () => {
+    it('reports all four templates as distinct audit targets', () => {
+      expect(new Set(TEMPLATE_NAMES).size).toBe(4);
+      expect(reports.size).toBe(TEMPLATE_NAMES.length);
+      for (const name of TEMPLATE_NAMES) {
+        expect(reports.get(name)?.template).toBe(name);
+      }
+    });
+
     it('generates a report for each template', () => {
       expect(reports.size).toBe(TEMPLATE_NAMES.length);
     });

@@ -1,30 +1,10 @@
 openapi: 3.0.3
 info:
-  title: Craft API
+  title: Backend API
   version: 1.0.0
   description: |
-    API for the Craft application.
-
-    ## Request size limits
-
-    All request size limits are enforced server-side; clients cannot bypass them.
-    Requests exceeding a limit are rejected with `413 Payload Too Large`.
-    Default limits (see `validate-request-size.ts`):
-
-    - `MAX_JSON_BODY_BYTES` — 1 MB (1,048,576 bytes) for JSON request bodies
-    - `MAX_MULTIPART_BODY_BYTES` — 10 MB (10,485,760 bytes) for multipart/form-data bodies
-    - `MAX_URL_LENGTH` — 2,048 characters for request URLs
-    - `MAX_HEADER_BYTES` — 16 KB (16,384 bytes) for request headers
-
-    ## Branding upload constraints
-
-    Branding asset uploads are limited to 2 MB (`MAX_BRANDING_UPLOAD_BYTES`).
-    Accepted file types: `image/png`, `image/jpeg`, `image/svg+xml`, `image/webp`.
-    Uploads that exceed the size limit return `413`; uploads with an unsupported
-    file type or otherwise invalid payload return `422`.
-servers:
-  - url: /api
-    description: API base path
+    Backend API contract. Stripe billing portal sessions are short-lived and
+    expire; clients must handle expiry by requesting a fresh portal session.
 paths:
   /templates:
     get:
@@ -66,7 +46,7 @@ paths:
       tags:
         - Domains
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
@@ -85,7 +65,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Domain'
         '401':
-          description: Unauthorized
+          description: Unauthorized.
           content:
             application/json:
               schema:
@@ -101,13 +81,68 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
-        '500':
-          description: Internal server error
+                $ref: '#/components/schemas/ErrorResponse'
+  /billing/portal:
+    post:
+      summary: Create a Stripe billing portal session
+      description: |
+        Creates a short-lived Stripe billing portal session for the authenticated
+        user. The returned `expiresAt` is the session expiry timestamp (ISO 8601).
+        If the session has expired, clients should request a new session rather
+        than reusing the previous `url`.
+      operationId: createBillingPortalSession
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                returnUrl:
+                  type: string
+                  format: uri
+                  description: Optional URL to return to after leaving the portal.
+      responses:
+        '200':
+          description: Billing portal session created.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/BillingPortalSession'
+        '400':
+          description: Malformed request (e.g. invalid returnUrl).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden - caller is not permitted to access billing portal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: |
+            Conflict - the existing portal session has expired and cannot be
+            reused. Request a new session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: Upstream Stripe request timed out. Safe to retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /domains/{domain}/https:
     get:
       summary: Get HTTPS provisioning state for a domain
@@ -336,3 +371,37 @@ paths:
         Cron-only e
 
 /* … truncated 5160 chars — edit only what you need near the top … */
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    BillingPortalSession:
+      type: object
+      required:
+        - url
+        - expiresAt
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Stripe-hosted billing portal URL.
+        expiresAt:
+          type: string
+          format: date-time
+          description: |
+            ISO 8601 timestamp at which the portal session expires. Clients must
+            not reuse the session after this time and should request a new one.
+    ErrorResponse:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          description: Machine-readable error code.
+        message:
+          type: string
+          description: Human-readable error message (no secrets or provider payloads).

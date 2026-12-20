@@ -75,12 +75,21 @@ export function createAuthResponse<T>(
 
 /**
  * Verify JWT signature is valid for the region
- * Ensures tokens from one region can be validated in another
+ * Ensures tokens from one region can be validated in another.
+ *
+ * When `expectedUserId` is provided, the token's subject must match it; this
+ * stops a session whose claims belong to a different user from being accepted.
+ * Claims are checked for completeness (non-empty token, non-empty user id).
  */
 export async function verifyRegionalJWT(
   token: string,
-  region: string
+  region: string,
+  expectedUserId?: string
 ): Promise<{ valid: boolean; payload?: Record<string, unknown>; error?: string }> {
+  if (typeof token !== 'string' || token.trim() === '') {
+    return { valid: false, error: 'Missing token' };
+  }
+
   try {
     const admin = getRegionalSupabaseAdmin(region);
     const {
@@ -90,6 +99,14 @@ export async function verifyRegionalJWT(
 
     if (error || !user) {
       return { valid: false, error: error?.message || 'Invalid token' };
+    }
+
+    if (typeof user.id !== 'string' || user.id.trim() === '') {
+      return { valid: false, error: 'Incomplete token claims' };
+    }
+
+    if (expectedUserId !== undefined && user.id !== expectedUserId) {
+      return { valid: false, error: 'Token subject mismatch' };
     }
 
     return { valid: true, payload: { user_id: user.id, email: user.email } };
