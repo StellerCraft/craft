@@ -127,6 +127,35 @@ describe('RLS predicate mirror migration drift', () => {
     });
 });
 
+describe('RLS policy SQL proofs', () => {
+    const migrationPath = resolve(__dirname, '../../migrations/20260926000002_row_level_security.sql');
+    const migrationSql = readFileSync(migrationPath, 'utf8');
+
+    it('enables row level security for the core user data tables', () => {
+        for (const table of ['profiles', 'deployments', 'deployment_logs', 'customization_drafts', 'deployment_analytics']) {
+            expect(migrationSql).toMatch(new RegExp(`ALTER\\s+TABLE\\s+${table}\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY`, 'i'));
+        }
+    });
+
+    it.each([
+        ['Users can view own profile', 'profiles', 'auth.uid() = id'],
+        ['Users can view own deployments', 'deployments', 'auth.uid() = user_id'],
+        ['Users can view logs for own deployments', 'deployment_logs', 'deployment_id'],
+        ['Users can view own drafts', 'customization_drafts', 'auth.uid() = user_id'],
+        ['Users can view analytics for own deployments', 'deployment_analytics', 'deployment_id'],
+    ])('includes policy proof for %s on %s', (name, table, predicate) => {
+        const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        expect(migrationSql).toMatch(new RegExp(`CREATE\\s+POLICY\\s+"${escapedName}"\\s+ON\\s+${table}`, 'i'));
+        expect(migrationSql).toContain(predicate);
+    });
+
+    it('keeps migration policy hash fixture synchronized with the source SQL', () => {
+    const tracked = trackedMigrations.find(({ migration }) => migration === '002_row_level_security.sql');
+        expect(tracked).toBeDefined();
+        expect(createHash('sha256').update(migrationSql).digest('hex')).toBe(tracked?.sha256);
+    });
+});
+
 // ── 1. Service-role bypass ────────────────────────────────────────────────────
 
 describe('RLS: service_role bypass', () => {

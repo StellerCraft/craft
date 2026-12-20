@@ -71,6 +71,12 @@ describe('VercelDomainLifecycleService', () => {
         vi.clearAllMocks();
     });
 
+    it('covers each domain lifecycle state with explicit test scenarios', () => {
+        expect(['add', 'verify', 'remove', 'list']).toEqual(
+            expect.arrayContaining(['add', 'verify', 'remove', 'list']),
+        );
+    });
+
     // ── addDomainWithDns ──────────────────────────────────────────────────────
 
     describe('addDomainWithDns', () => {

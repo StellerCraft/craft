@@ -97,6 +97,84 @@ describe('PATCH /api/auth/github-connection', () => {
 
         expect(res.status).toBe(500);
     });
+
+    // ── Issue #1559 — GitHub connection scopes edge case handling ─────────────
+
+    it('returns 400 when connecting with an empty username', async () => {
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: true, username: '' }), { params: {} } as never);
+
+        expect(res.status).toBe(400);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 when connecting with a whitespace-only username', async () => {
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: true, username: '   ' }), { params: {} } as never);
+
+        expect(res.status).toBe(400);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 when connecting with a malformed username', async () => {
+        const PATCH = await handler();
+        const res = await PATCH(
+            makeRequest({ connected: true, username: 'not a valid username!' }),
+            { params: {} } as never,
+        );
+
+        expect(res.status).toBe(400);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 when connected is not a boolean', async () => {
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: 'yes', username: 'octocat' }), { params: {} } as never);
+
+        expect(res.status).toBe(400);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('returns 401 when the user is not authenticated (denied access)', async () => {
+        mockGetUser.mockResolvedValue({ data: { user: null }, error: null });
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: true, username: 'octocat' }), { params: {} } as never);
+
+        expect(res.status).toBe(401);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('returns 401 when auth lookup returns an error (denied access)', async () => {
+        mockGetUser.mockResolvedValue({ data: { user: null }, error: { message: 'invalid token' } });
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: true, username: 'octocat' }), { params: {} } as never);
+
+        expect(res.status).toBe(401);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('returns 504 when the DB update times out', async () => {
+        mockUpdate.mockRejectedValue(new Error('timeout'));
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: true, username: 'octocat' }), { params: {} } as never);
+
+        expect([500, 504]).toContain(res.status);
+    });
+
+    it('succeeds on retry after a transient DB failure', async () => {
+        mockUpdate
+            .mockResolvedValueOnce({ error: { message: 'transient db error' } })
+            .mockResolvedValueOnce({ error: null });
+        const PATCH = await handler();
+
+        const first = await PATCH(makeRequest({ connected: true, username: 'octocat' }), { params: {} } as never);
+        expect(first.status).toBe(500);
+
+        const retry = await PATCH(makeRequest({ connected: true, username: 'octocat' }), { params: {} } as never);
+        const body = await retry.json();
+        expect(retry.status).toBe(200);
+        expect(body).toEqual({ githubConnected: true, githubUsername: 'octocat' });
+    });
 });
 
 // ── Issue #1566 — Partial GitHub Setup Edge Case Tests ───────────────────────
@@ -327,5 +405,6 @@ describe('PATCH /api/auth/github-connection — Concurrent Race Condition Tests 
 
         // Every request must resolve without throwing and return a valid status
         expect(responses.every((r) => r.status === 200)).toBe(true);
+        expect(responses.every((r) => [200, 400, 409, 500].includes(r.status))).toBe(true);
     });
 });

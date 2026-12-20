@@ -16,8 +16,10 @@ import { z } from 'zod';
 import { withAuth } from '@/lib/api/with-auth';
 
 // GitHub usernames: 1-39 chars, alphanumeric or single hyphens, cannot start/end
-// with a hyphen or contain consecutive hyphens. Rejecting malformed usernames
-// here prevents a partial GitHub setup from being persisted.
+// with a hyphen or contain consecutive hyphens. Normalize surrounding whitespace
+// before validation so accidental padding does not cause spurious failures.
+// Rejecting malformed usernames here prevents a partial GitHub setup from being
+// persisted.
 const githubUsernameSchema = z
     .string()
     .trim()
@@ -36,6 +38,10 @@ export const PATCH = withAuth(async (req: NextRequest, { user, supabase }) => {
         body = await req.json();
     } catch {
         return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
+    }
+
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
     }
 
     const parsed = schema.safeParse(body);

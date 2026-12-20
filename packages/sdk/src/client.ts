@@ -325,17 +325,6 @@ export class CraftClient {
           resolveRetryAfterMs(res, errorBody),
         );
       }
-      if (retryAfterMs > this.maxRetryDelayMs) {
-        throw new CraftApiError(
-          429,
-          `Rate limit exceeded; server asked to retry after ${retryAfterMs}ms which exceeds the ${this.maxRetryDelayMs}ms limit: ${message}`,
-          code ?? 'RATE_LIMITED',
-          retryAfterMs,
-        );
-      }
-      await sleep(retryAfterMs);
-      continue;
-
       throw new CraftApiError(res.status, message || `Request failed with status ${res.status}`, code);
     }
   }

@@ -56,15 +56,24 @@ import { fetchAndValidateScopes } from '@/lib/github/scope-validator';
 const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 const GITHUB_USER_URL = 'https://api.github.com/user';
 const STATE_COOKIE = 'github_oauth_state';
+const GITHUB_FETCH_TIMEOUT_MS = 10_000;
 
 function redirectError(base: string, reason: string): NextResponse {
     return NextResponse.redirect(`${base}/app?github=error&reason=${reason}`);
 }
 
-function redirectPartial(base: string): NextResponse {
-    const response = NextResponse.redirect(`${base}/app?github=partial`);
+function clearStateCookie(response: NextResponse): NextResponse {
     response.cookies.set(STATE_COOKIE, '', { maxAge: 0, path: '/' });
     return response;
+}
+
+function redirectErrorAndClear(base: string, reason: string): NextResponse {
+    return clearStateCookie(redirectError(base, reason));
+}
+
+function redirectPartial(base: string): NextResponse {
+    const response = NextResponse.redirect(`${base}/app?github=partial`);
+    return clearStateCookie(response);
 }
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
@@ -83,13 +92,13 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         if (installationId || setupAction) {
             return redirectPartial(origin);
         }
-        return redirectError(origin, 'missing_code');
+        return redirectErrorAndClear(origin, 'missing_code');
     }
 
     // ── 2. CSRF state check ───────────────────────────────────────────────────
     const storedState = req.cookies.get(STATE_COOKIE)?.value;
-    if (!storedState || storedState !== state) {
-        return redirectError(origin, 'state_mismatch');
+    if (!storedState || !state || storedState !== state) {
+        return redirectErrorAndClear(origin, 'state_mismatch');
     }
 
     // ── 3. Exchange code for access token ─────────────────────────────────────
@@ -106,7 +115,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
                 client_secret: process.env.GITHUB_CLIENT_SECRET,
                 code,
             }),
+            signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
         });
+
+        if (!tokenRes.ok) {
+            return redirectErrorAndClear(origin, 'token_exchange');
+        }
 
         const tokenData = (await tokenRes.json()) as {
             access_token?: string;
@@ -114,22 +128,33 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         };
 
         if (!tokenData.access_token) {
-            return redirectError(origin, 'token_exchange');
+            return redirectErrorAndClear(origin, 'token_exchange');
         }
 
         accessToken = tokenData.access_token;
     } catch {
-        return redirectError(origin, 'token_exchange');
+        return redirectErrorAndClear(origin, 'token_exchange');
     }
 
     // ── 4. Validate OAuth scopes ──────────────────────────────────────────────
     // The token must grant `repo` and `read:user` before any deployment work
     // is attempted. Missing scopes redirect to re-authorization rather than
     // surfacing a mid-deployment failure.
-    const scopeResult = await fetchAndValidateScopes(accessToken);
-    if (!scopeResult.valid) {
-        const missing = scopeResult.missingScopes.join(',');
-        return redirectError(origin, `insufficient_scopes&missing=${encodeURIComponent(missing)}`);
+    let scopeResult: Awaited<ReturnType<typeof fetchAndValidateScopes>>;
+    try {
+        scopeResult = await fetchAndValidateScopes(accessToken);
+    } catch {
+        return redirectErrorAndClear(origin, 'insufficient_scopes');
+    }
+
+    if (!scopeResult || !scopeResult.valid) {
+        const missing = Array.isArray(scopeResult?.missingScopes)
+            ? scopeResult.missingScopes.filter(Boolean).join(',')
+            : '';
+        const reason = missing
+            ? `insufficient_scopes&missing=${encodeURIComponent(missing)}`
+            : 'insufficient_scopes';
+        return redirectErrorAndClear(origin, reason);
     }
 
     // ── 5. Fetch GitHub username ──────────────────────────────────────────────
@@ -140,20 +165,21 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
                 Authorization: `Bearer ${accessToken}`,
                 Accept: 'application/vnd.github+json',
             },
+            signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
         });
 
         if (!userRes.ok) {
-            return redirectError(origin, 'user_fetch');
+            return redirectErrorAndClear(origin, 'user_fetch');
         }
 
         const userData = (await userRes.json()) as { login?: string };
-        if (!userData.login) {
-            return redirectError(origin, 'user_fetch');
+        if (!userData.login || typeof userData.login !== 'string') {
+            return redirectErrorAndClear(origin, 'user_fetch');
         }
 
         githubUsername = userData.login;
     } catch {
-        return redirectError(origin, 'user_fetch');
+        return redirectErrorAndClear(origin, 'user_fetch');
     }
 
     // ── 6. Require an active Craft session ────────────────────────────────────
@@ -161,7 +187,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const { data: { user } } = await supabase.auth.getUser();
 
     if (!user) {
-        return redirectError(origin, 'unauthenticated');
+        return redirectErrorAndClear(origin, 'unauthenticated');
     }
 
     // ── 7. Persist connection on the profile ──────────────────────────────────
@@ -176,11 +202,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         .eq('id', user.id);
 
     if (dbError) {
-        return redirectError(origin, 'db_error');
+        return redirectErrorAndClear(origin, 'db_error');
     }
 
     // ── 8. Clear state cookie and redirect to success ─────────────────────────
     const response = NextResponse.redirect(`${origin}/app?github=connected`);
-    response.cookies.set(STATE_COOKIE, '', { maxAge: 0, path: '/' });
-    return response;
+    return clearStateCookie(response);
 }
