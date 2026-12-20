@@ -37,6 +37,12 @@ export interface RetryConfig {
     isRetryable?: (err: unknown) => boolean;
     /** Injected sleep function — override in tests to avoid real delays. */
     sleep?: (ms: number) => Promise<void>;
+    /**
+     * Optional abort signal. When aborted, retrying stops immediately and a
+     * `RetryAbortedError` is thrown (never `RetryExhaustedError`), and no
+     * further backoff sleep is performed.
+     */
+    signal?: AbortSignal;
 }
 
 /** Thrown when all attempts are exhausted. Wraps the last error. */
@@ -49,6 +55,20 @@ export class RetryExhaustedError extends Error {
             `Operation failed after ${attempts} attempt${attempts === 1 ? '' : 's'}: ${cause instanceof Error ? cause.message : String(cause)}`,
         );
         this.name = 'RetryExhaustedError';
+    }
+}
+
+/** Thrown when retrying is cancelled via an `AbortSignal`. */
+export class RetryAbortedError extends Error {
+    constructor(
+        public readonly attempts: number,
+        public readonly reason?: unknown,
+    ) {
+        super('Operation aborted before retry completed');
+        this.name = 'RetryAbortedError';
+        if (reason !== undefined) {
+            this.cause = reason;
+        }
     }
 }
 
@@ -74,6 +94,40 @@ const realSleep = (ms: number): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
+ * Sleeps for `ms` but rejects with `RetryAbortedError` as soon as `signal`
+ * aborts, so cancellation is not delayed by a pending backoff timer.
+ */
+function abortableSleep(
+    ms: number,
+    signal: AbortSignal | undefined,
+    attempts: number,
+    sleep: (ms: number) => Promise<void>,
+): Promise<void> {
+    if (!signal) {
+        return sleep(ms);
+    }
+    if (signal.aborted) {
+        return Promise.reject(new RetryAbortedError(attempts, signal.reason));
+    }
+    return new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+            reject(new RetryAbortedError(attempts, signal.reason));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        sleep(ms).then(
+            () => {
+                signal.removeEventListener('abort', onAbort);
+                resolve();
+            },
+            (err) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+            },
+        );
+    });
+}
+
+/**
  * Executes `fn`, retrying on transient errors with exponential backoff + jitter.
  * Throws `RetryExhaustedError` if all attempts fail.
  */
@@ -84,6 +138,7 @@ export async function withRetry<T>(fn: () => Promise<T>, config: RetryConfig = {
         maxDelayMs = 10_000,
         isRetryable = defaultIsRetryable,
         sleep = realSleep,
+        signal,
     } = config;
 
     // Clamp to at least 1 so the operation is always attempted once.
@@ -92,10 +147,18 @@ export async function withRetry<T>(fn: () => Promise<T>, config: RetryConfig = {
     let lastError: unknown;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (signal?.aborted) {
+            throw new RetryAbortedError(attempt, signal.reason);
+        }
+
         try {
             return await fn();
         } catch (err) {
             lastError = err;
+
+            if (signal?.aborted) {
+                throw new RetryAbortedError(attempt + 1, signal.reason);
+            }
 
             const isLast = attempt === maxAttempts - 1;
             if (isLast || !isRetryable(err)) {
@@ -103,7 +166,7 @@ export async function withRetry<T>(fn: () => Promise<T>, config: RetryConfig = {
             }
 
             const delay = computeDelay(attempt, baseDelayMs, maxDelayMs);
-            await sleep(delay);
+            await abortableSleep(delay, signal, attempt + 1, sleep);
         }
     }
 

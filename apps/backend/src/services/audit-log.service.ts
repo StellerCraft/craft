@@ -19,6 +19,155 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { encrypt } from '@/lib/crypto/field-encryption';
 
+// ── Redaction ─────────────────────────────────────────────────────────────────
+
+/** Maximum nesting depth traversed when redacting snapshots. */
+const MAX_REDACT_DEPTH = 8;
+
+/** Placeholder written in place of redacted values. */
+const REDACTED = '***';
+
+/**
+ * Keys whose values must never be persisted in plaintext, matched
+ * case-insensitively against the full key name or any underscore/dash/camel
+ * separated segment.
+ */
+const SENSITIVE_KEY_SEGMENTS = new Set([
+    'token',
+    'tokens',
+    'secret',
+    'secrets',
+    'password',
+    'passwd',
+    'pwd',
+    'apikey',
+    'authorization',
+    'cookie',
+    'credential',
+    'credentials',
+    'privatekey',
+    'accesskey',
+    'sessionid',
+    'ssn',
+    'cardnumber',
+    'cvv',
+    'cvc',
+    'iban',
+    'accountnumber',
+    'routingnumber',
+    'email',
+    'phone',
+    'phonenumber',
+    'address',
+    'postalcode',
+    'zipcode',
+    'dateofbirth',
+    'dob',
+]);
+
+/** Keys that are safe even though they contain a sensitive-looking segment. */
+const SAFE_KEY_NAMES = new Set([
+    'tokenid',
+    'tokenname',
+    'tokenprefix',
+    'tokenlastused',
+    'tokencreatedat',
+    'tokenexpiresat',
+    'emailverified',
+    'emailverifiedat',
+    'phonenumberverified',
+]);
+
+/** Value patterns that look like PII or credentials regardless of key name. */
+const SENSITIVE_VALUE_PATTERNS: RegExp[] = [
+    // Email addresses
+    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
+    // Payment card numbers (13–19 digits, optionally separated)
+    /\b(?:\d[ -]*?){13,19}\b/,
+    // US SSN
+    /\b\d{3}-\d{2}-\d{4}\b/,
+    // Bearer / basic auth headers
+    /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/i,
+    // Common provider token prefixes
+    /\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|rk|xox[baprs])_[A-Za-z0-9_-]{8,}\b/,
+];
+
+function normalizeKeySegments(key: string): string[] {
+    return key
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean);
+}
+
+function isSensitiveKey(key: string): boolean {
+    const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (SAFE_KEY_NAMES.has(normalized)) return false;
+    return normalizeKeySegments(key).some((segment) => SENSITIVE_KEY_SEGMENTS.has(segment));
+}
+
+function isSensitiveValue(value: string): boolean {
+    return SENSITIVE_VALUE_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+function redactValue(
+    value: unknown,
+    depth: number,
+    seen: WeakSet<object>,
+): unknown {
+    if (value === null || value === undefined) return value;
+
+    if (typeof value === 'string') {
+        return isSensitiveValue(value) ? REDACTED : value;
+    }
+
+    if (typeof value !== 'object') return value;
+
+    if (depth >= MAX_REDACT_DEPTH) return REDACTED;
+
+    if (seen.has(value as object)) return '[Circular]';
+    seen.add(value as object);
+
+    try {
+        if (Array.isArray(value)) {
+            return value.map((item) => redactValue(item, depth + 1, seen));
+        }
+
+        if (value instanceof Date) {
+            return value.toISOString();
+        }
+
+        const result: Record<string, unknown> = {};
+        for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+            if (isSensitiveKey(key)) {
+                result[key] = REDACTED;
+                continue;
+            }
+            result[key] = redactValue(nested, depth + 1, seen);
+        }
+        return result;
+    } finally {
+        seen.delete(value as object);
+    }
+}
+
+/**
+ * Recursively redacts sensitive keys and PII from a snapshot before it is
+ * encrypted. Non-object inputs (including malformed values) are normalized to
+ * `null` so the stored payload shape stays deterministic.
+ */
+export function redactSnapshot(snapshot: unknown): Record<string, unknown> | null {
+    if (snapshot === null || snapshot === undefined) return null;
+    if (typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
+
+    const redacted = redactValue(snapshot, 0, new WeakSet<object>());
+    if (redacted === null || typeof redacted !== 'object' || Array.isArray(redacted)) {
+        return null;
+    }
+    return redacted as Record<string, unknown>;
+}
+=======
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export type AuditAction =
@@ -80,12 +229,22 @@ export class AuditLogService {
      */
     async log(entry: AuditLogEntry): Promise<void> {
         const payload = {
-            before: entry.before ?? null,
-            after: entry.after ?? null,
+            before: redactSnapshot(entry.before),
+            after: redactSnapshot(entry.after),
             correlationId: entry.correlationId ?? null,
         };
 
-        const encryptedPayload = encrypt(JSON.stringify(payload));
+        let encryptedPayload: string;
+        try {
+            encryptedPayload = encrypt(JSON.stringify(payload));
+        } catch {
+            // Never surface encryption/serialization details to the caller.
+            console.error('[audit-log] Failed to encrypt audit payload', {
+                action: entry.action,
+                actorId: entry.actorId,
+            });
+            return;
+        }
 
         const row: StoredAuditRow = {
             actor_id: entry.actorId,

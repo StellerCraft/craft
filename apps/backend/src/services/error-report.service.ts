@@ -22,22 +22,59 @@ export function sanitizeString(s: string): string {
         .replace(CREDIT_CARD_RE, '[REDACTED_CARD]');
 }
 
+const MAX_SANITIZE_DEPTH = 10;
+
+function sanitizeValue(value: unknown, seen: WeakSet<object>, depth: number): unknown {
+    if (typeof value === 'string') {
+        return sanitizeString(value);
+    }
+
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+
+    if (depth >= MAX_SANITIZE_DEPTH) {
+        return '[REDACTED_DEPTH_LIMIT]';
+    }
+
+    if (seen.has(value)) {
+        return '[REDACTED_CIRCULAR]';
+    }
+
+    seen.add(value);
+
+    if (Array.isArray(value)) {
+        return value.map((item) => sanitizeValue(item, seen, depth + 1));
+    }
+
+    const result: Record<string, unknown> = {};
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+        result[key] = sanitizeValue(nested, seen, depth + 1);
+    }
+    return result;
+}
+
 function sanitizeContext(ctx: ErrorContext): ErrorContext {
+    if (ctx === null || typeof ctx !== 'object') {
+        return { message: '' } as ErrorContext;
+    }
+
+    const sanitized = sanitizeValue(ctx, new WeakSet<object>(), 0) as Record<string, unknown>;
+    const message = typeof sanitized.message === 'string' ? sanitized.message : '';
+
     return {
-        ...ctx,
-        message: sanitizeString(ctx.message),
-        ...(ctx.url !== undefined && { url: sanitizeString(ctx.url) }),
-        ...(ctx.code !== undefined && { code: sanitizeString(ctx.code) }),
-        ...(ctx.userAgent !== undefined && { userAgent: sanitizeString(ctx.userAgent) }),
-        ...(ctx.stackTrace !== undefined && { stackTrace: sanitizeString(ctx.stackTrace) }),
+        ...(sanitized as ErrorContext),
+        message,
     };
 }
 
 function sanitizeRequest(req: SubmitErrorReportRequest): SubmitErrorReportRequest {
+    const description = typeof req?.description === 'string' ? sanitizeString(req.description) : '';
+
     return {
         ...req,
-        description: sanitizeString(req.description),
-        errorContext: sanitizeContext(req.errorContext),
+        description,
+        errorContext: sanitizeContext(req?.errorContext),
     };
 }
 

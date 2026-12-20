@@ -14,6 +14,92 @@ import { NextResponse } from 'next/server';
 import type { ErrorCode, ApiErrorResponse } from '@craft/types';
 import { ERROR_CODE_META } from '@craft/types';
 
+// ── Recursive redaction ──────────────────────────────────────────────────────
+
+const REDACTED = '[REDACTED]';
+
+/**
+ * Keys whose values must never be serialized into an API error response.
+ * Matched case-insensitively against the full key name.
+ */
+const SENSITIVE_KEY_PATTERN =
+    /(pass(word|phrase)?|secret|token|api[-_]?key|private[-_]?key|credential|authorization|cookie|session|ssn|social[-_]?security|credit[-_]?card|card[-_]?number|cvv|cvc|iban|account[-_]?number|phone|email|address|dob|date[-_]?of[-_]?birth|pii)/i;
+
+/** Maximum traversal depth to guard against cyclic or pathological payloads. */
+const MAX_REDACT_DEPTH = 8;
+
+function isSensitiveKey(key: string): boolean {
+    return SENSITIVE_KEY_PATTERN.test(key);
+}
+
+/**
+ * Recursively redact sensitive values from arbitrary error metadata/details.
+ * Handles nested objects, arrays, cycles, and non-serializable values.
+ * Never throws — malformed input degrades to a safe placeholder.
+ */
+export function redactErrorDetails(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+    if (value === null || value === undefined) return value;
+
+    if (typeof value === 'string') {
+        // Redact common inline secret shapes (bearer tokens, emails) defensively.
+        return value
+            .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, `Bearer ${REDACTED}`)
+            .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, REDACTED);
+    }
+
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+        return value;
+    }
+
+    if (typeof value === 'function' || typeof value === 'symbol') {
+        return REDACTED;
+    }
+
+    if (depth >= MAX_REDACT_DEPTH) {
+        return REDACTED;
+    }
+
+    if (value instanceof Error) {
+        // Never leak stack traces or raw messages from nested errors.
+        return { name: value.name, message: redactErrorDetails(value.message, depth + 1, seen) };
+    }
+
+    if (value instanceof Date) {
+        return value.toISOString();
+    }
+
+    if (typeof value === 'object') {
+        if (seen.has(value as object)) return REDACTED;
+        seen.add(value as object);
+
+        if (Array.isArray(value)) {
+            return value.map((item) => redactErrorDetails(item, depth + 1, seen));
+        }
+
+        const out: Record<string, unknown> = {};
+        for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+            if (isSensitiveKey(key)) {
+                out[key] = REDACTED;
+            } else {
+                out[key] = redactErrorDetails(val, depth + 1, seen);
+            }
+        }
+        return out;
+    }
+
+    return REDACTED;
+}
+
+function redactDetails(
+    details?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+    if (!details) return undefined;
+    const redacted = redactErrorDetails(details);
+    return redacted && typeof redacted === 'object' && !Array.isArray(redacted)
+        ? (redacted as Record<string, unknown>)
+        : undefined;
+}
+
 // ── Typed application errors ─────────────────────────────────────────────────
 
 export class AppError extends Error {
@@ -99,12 +185,12 @@ export function handleApiError(
     const { code, message } = classifyUnknown(err);
     const meta = ERROR_CODE_META[code];
 
-    const details = err instanceof AppError ? err.details : undefined;
+    const details = redactDetails(err instanceof AppError ? err.details : undefined);
 
     const body: ApiErrorResponse = {
         code,
         category: meta.category,
-        message,
+        message: redactErrorDetails(message) as string,
         ...(details && { details }),
         ...(correlationId && { correlationId }),
     };
@@ -119,11 +205,12 @@ export function validationError(
     details: Record<string, unknown>,
     correlationId?: string,
 ): NextResponse<ApiErrorResponse> {
+    const safeDetails = redactDetails(details) ?? {};
     const body: ApiErrorResponse = {
         code: 'VALIDATION_SCHEMA_ERROR',
         category: 'validation',
         message: 'Validation failed.',
-        details,
+        details: safeDetails,
         ...(correlationId && { correlationId }),
     };
     return NextResponse.json(body, { status: 400 });
@@ -140,4 +227,18 @@ export function unauthorizedError(correlationId?: string): NextResponse<ApiError
         ...(correlationId && { correlationId }),
     };
     return NextResponse.json(body, { status: 401 });
+}
+
+/**
+ * Build a 403 Forbidden response. Fail-closed: never echoes caller-supplied
+ * details that could leak authorization internals.
+ */
+export function forbiddenError(correlationId?: string): NextResponse<ApiErrorResponse> {
+    const body: ApiErrorResponse = {
+        code: 'AUTH_FORBIDDEN',
+        category: 'auth',
+        message: 'Access denied.',
+        ...(correlationId && { correlationId }),
+    };
+    return NextResponse.json(body, { status: 403 });
 }

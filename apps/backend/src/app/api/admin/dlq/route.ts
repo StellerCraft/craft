@@ -2,6 +2,51 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withRole } from '@/lib/api/with-role';
 import { webhookDLQ, type DLQEntry } from '@/lib/webhook-dlq/dead-letter-queue';
 import { jobQueueService, type DLQRecord } from '@/services/job-queue.service';
+import { redactSensitiveData } from '@/lib/security/redact';
+
+// ── Query validation ──────────────────────────────────────────────────────────
+
+const DEFAULT_LIMIT = 100;
+const MAX_LIMIT = 500;
+
+interface ParsedListQuery {
+    limit: number;
+    offset: number;
+}
+
+/**
+ * Parse and validate pagination query params. Returns null when the input is
+ * malformed so the caller can respond with a consistent 400.
+ */
+function parseListQuery(req: NextRequest): ParsedListQuery | null {
+    const params = req.nextUrl.searchParams;
+    const rawLimit = params.get('limit');
+    const rawOffset = params.get('offset');
+
+    let limit = DEFAULT_LIMIT;
+    if (rawLimit !== null) {
+        if (!/^\d+$/.test(rawLimit)) return null;
+        limit = Number(rawLimit);
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) return null;
+    }
+
+    let offset = 0;
+    if (rawOffset !== null) {
+        if (!/^\d+$/.test(rawOffset)) return null;
+        offset = Number(rawOffset);
+        if (!Number.isSafeInteger(offset) || offset < 0) return null;
+    }
+
+    return { limit, offset };
+}
+
+/**
+ * Recursively redact an entry (including nested `raw` payloads) so secrets,
+ * tokens, PII, and internal provider payloads never leave the server.
+ */
+function sanitizeEntry(entry: UnifiedDLQEntry): UnifiedDLQEntry {
+    return redactSensitiveData(entry) as UnifiedDLQEntry;
+}
 
 /**
  * Combined Dead-Letter Queue View
@@ -129,13 +174,17 @@ function getJobRecordTenantId(record: DLQRecord): string | null {
  * Returns a combined view of all DLQ entries from both sources, sorted
  * by createdAt descending (most recent failures first).
  *
- * Optional query parameter:
+ * Optional query parameters:
+ *   limit    – maximum number of entries to return (1-500, default 100).
+ *   offset   – number of entries to skip (>= 0, default 0).
  *   tenantId – restrict results to entries belonging to the given tenant.
  *              Malformed values (empty/whitespace/too long) return 400.
  *
  * Response shape:
  * {
  *   total: number,
+ *   limit: number,
+ *   offset: number,
  *   bySource: { webhook_dlq: number, job_dlq: number },
  *   entries: UnifiedDLQEntry[],
  *   _links: {
@@ -145,6 +194,14 @@ function getJobRecordTenantId(record: DLQRecord): string | null {
  * }
  */
 export const GET = withRole('admin', async (req: NextRequest) => {
+    const query = parseListQuery(req);
+    if (!query) {
+        return NextResponse.json(
+            { error: 'Invalid query parameters. limit must be 1-500 and offset must be >= 0.' },
+            { status: 400 }
+        );
+    }
+
     const tenantFilter = parseTenantFilter(req);
     if (!tenantFilter.ok) {
         return NextResponse.json(
@@ -167,7 +224,9 @@ export const GET = withRole('admin', async (req: NextRequest) => {
     } catch (err: any) {
         // Surface the error as a partial response rather than failing the whole
         // request — the webhook DLQ is still valid and useful.
-        console.error('[admin/dlq] Failed to fetch job DLQ entries:', err?.message);
+        // Never log raw provider payloads or secrets; redact before logging.
+        const safeMessage = redactSensitiveData(err?.message ?? 'unknown error');
+        console.error('[admin/dlq] Failed to fetch job DLQ entries:', safeMessage);
     }
 
     // Apply tenant filter consistently across both sources.
@@ -180,12 +239,19 @@ export const GET = withRole('admin', async (req: NextRequest) => {
         );
     }
 
-    const entries = [...webhookEntries, ...jobEntries].sort(
+    const sorted = [...webhookEntries, ...jobEntries].sort(
         (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
 
+    const total = sorted.length;
+    const entries = sorted
+        .slice(query.offset, query.offset + query.limit)
+        .map(sanitizeEntry);
+
     return NextResponse.json({
-        total: entries.length,
+        total,
+        limit: query.limit,
+        offset: query.offset,
         bySource: {
             webhook_dlq: webhookEntries.length,
             job_dlq: jobEntries.length,

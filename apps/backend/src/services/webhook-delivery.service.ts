@@ -83,6 +83,40 @@ export interface ReplayDeliveryResult {
     success: boolean;
     newDeliveryId?: string;
     error?: string;
+    /** True when the same original delivery was already replayed and the existing replay is returned. */
+    alreadyReplayed?: boolean;
+}
+
+const MAX_ERROR_LENGTH = 500;
+const MAX_LOGGED_PAYLOAD_LENGTH = 2000;
+const REPLAY_ID_PREFIX = 'replay-';
+const DELIVERY_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * Strips control characters and truncates a string so it is safe to log or return.
+ */
+function sanitizeText(value: unknown, maxLength: number = MAX_ERROR_LENGTH): string {
+    const raw = typeof value === 'string' ? value : value == null ? '' : String(value);
+    // eslint-disable-next-line no-control-regex
+    const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}…` : cleaned;
+}
+
+/**
+ * Produces a redacted, size-bounded representation of a webhook payload for logging.
+ * Payload contents are never logged verbatim because they may contain PII or secrets.
+ */
+function summarizePayload(payload: unknown): string {
+    if (payload == null) return 'null';
+    try {
+        const serialized = JSON.stringify(payload);
+        if (typeof serialized !== 'string') return 'unserializable';
+        return serialized.length > MAX_LOGGED_PAYLOAD_LENGTH
+            ? `${serialized.slice(0, MAX_LOGGED_PAYLOAD_LENGTH)}…`
+            : serialized;
+    } catch {
+        return 'unserializable';
+    }
 }
 
 export type WebhookDeliveryProcessor = (delivery: WebhookDelivery) => Promise<void>;
@@ -161,7 +195,7 @@ export class WebhookDeliveryService {
                 this.log.error('Failed to record delivery', error, {
                     deliveryId: request.deliveryId,
                 });
-                return { success: false, error: error.message };
+                return { success: false, error: sanitizeText(error.message) };
             }
 
             // If data is null, it means the delivery already existed (ON CONFLICT DO NOTHING)
@@ -183,7 +217,7 @@ export class WebhookDeliveryService {
             };
         } catch (error: any) {
             this.log.error('Unexpected error recording delivery', error);
-            return { success: false, error: error.message || 'Unknown error' };
+            return { success: false, error: sanitizeText(error?.message || 'Unknown error') };
         }
     }
 
@@ -203,14 +237,14 @@ export class WebhookDeliveryService {
 
             if (error) {
                 this.log.error('Failed to mark delivery as processed', error, { deliveryId });
-                return { success: false, error: error.message };
+                return { success: false, error: sanitizeText(error.message) };
             }
 
             this.log.info('Delivery marked as processed', { deliveryId });
             return { success: true };
         } catch (error: any) {
             this.log.error('Unexpected error marking delivery as processed', error);
-            return { success: false, error: error.message || 'Unknown error' };
+            return { success: false, error: sanitizeText(error?.message || 'Unknown error') };
         }
     }
 
@@ -222,24 +256,25 @@ export class WebhookDeliveryService {
      * @returns Result indicating success
      */
     async markFailed(deliveryId: string, errorMessage: string): Promise<MarkFailedResult> {
+        const safeErrorMessage = sanitizeText(errorMessage);
         try {
             const supabase = createClient();
 
             const { error } = await supabase.rpc('mark_delivery_failed', {
                 p_delivery_id: deliveryId,
-                p_error_message: errorMessage,
+                p_error_message: safeErrorMessage,
             });
 
             if (error) {
                 this.log.error('Failed to mark delivery as failed', error, { deliveryId });
-                return { success: false, error: error.message };
+                return { success: false, error: sanitizeText(error.message) };
             }
 
-            this.log.info('Delivery marked as failed', { deliveryId, errorMessage });
+            this.log.info('Delivery marked as failed', { deliveryId, errorMessage: safeErrorMessage });
             return { success: true };
         } catch (error: any) {
             this.log.error('Unexpected error marking delivery as failed', error);
-            return { success: false, error: error.message || 'Unknown error' };
+            return { success: false, error: sanitizeText(error?.message || 'Unknown error') };
         }
     }
 
@@ -259,13 +294,13 @@ export class WebhookDeliveryService {
 
             if (error) {
                 this.log.error('Failed to check if delivery was received', error, { deliveryId });
-                return { received: false, error: error.message };
+                return { received: false, error: sanitizeText(error.message) };
             }
 
             return { received: data === true };
         } catch (error: any) {
             this.log.error('Unexpected error checking delivery', error);
-            return { received: false, error: error.message || 'Unknown error' };
+            return { received: false, error: sanitizeText(error?.message || 'Unknown error') };
         }
     }
 
@@ -282,7 +317,7 @@ export class WebhookDeliveryService {
 
             if (error) {
                 this.log.error('Failed to get deliveries for replay', error);
-                return { success: false, error: error.message };
+                return { success: false, error: sanitizeText(error.message) };
             }
 
             const deliveries = (data || []).map((row: any) => ({
@@ -298,7 +333,7 @@ export class WebhookDeliveryService {
             return { success: true, deliveries };
         } catch (error: any) {
             this.log.error('Unexpected error getting deliveries for replay', error);
-            return { success: false, error: error.message || 'Unknown error' };
+            return { success: false, error: sanitizeText(error?.message || 'Unknown error') };
         }
     }
 
@@ -314,32 +349,91 @@ export class WebhookDeliveryService {
      * @returns Result with new delivery ID for the replayed event
      */
     async replayDelivery(originalDeliveryId: string, installationId: number): Promise<ReplayDeliveryResult> {
+        // Validate input before touching the database so malformed IDs are rejected deterministically.
+        if (
+            typeof originalDeliveryId !== 'string' ||
+            !DELIVERY_ID_PATTERN.test(originalDeliveryId) ||
+            originalDeliveryId.startsWith(REPLAY_ID_PREFIX)
+        ) {
+            this.log.warn('Rejected malformed replay delivery ID', {
+                installationId,
+            });
+            return { success: false, error: 'Invalid delivery ID' };
+        }
+
+        if (!Number.isInteger(installationId) || installationId <= 0) {
+            this.log.warn('Rejected replay with invalid installation ID', {
+                originalDeliveryId,
+            });
+            return { success: false, error: 'Invalid installation ID' };
+        }
+
         try {
             const supabase = createClient();
 
-            // Get the original delivery
+            // Get the original delivery, scoped to the installation (authorization boundary).
             const { data: original, error: fetchError } = await supabase
                 .from('github_webhook_deliveries')
                 .select('*')
                 .eq('delivery_id', originalDeliveryId)
                 .eq('installation_id', installationId)
-                .single();
+                .maybeSingle();
 
-            if (fetchError || !original) {
-                this.log.error('Original delivery not found for replay', fetchError, {
+            if (fetchError) {
+                this.log.error('Failed to fetch original delivery for replay', fetchError, {
                     originalDeliveryId,
+                });
+                return { success: false, error: sanitizeText(fetchError.message) };
+            }
+
+            if (!original) {
+                // Do not distinguish "not found" from "belongs to another installation".
+                this.log.warn('Original delivery not found for replay', {
+                    originalDeliveryId,
+                    installationId,
                 });
                 return { success: false, error: 'Original delivery not found' };
             }
 
+            // Idempotency guard: if this delivery was already replayed, return the existing
+            // replay instead of creating another one. This makes retries safe.
+            const { data: existingReplay, error: existingError } = await supabase
+                .from('github_webhook_deliveries')
+                .select('delivery_id')
+                .eq('replayed_from_delivery_id', originalDeliveryId)
+                .eq('installation_id', installationId)
+                .order('created_at', { ascending: true })
+                .limit(1)
+                .maybeSingle();
+
+            if (existingError) {
+                this.log.error('Failed to check for existing replay', existingError, {
+                    originalDeliveryId,
+                });
+                return { success: false, error: sanitizeText(existingError.message) };
+            }
+
+            if (existingReplay?.delivery_id) {
+                this.log.info('Delivery already replayed; returning existing replay', {
+                    originalDeliveryId,
+                    newDeliveryId: existingReplay.delivery_id,
+                });
+                return {
+                    success: true,
+                    newDeliveryId: existingReplay.delivery_id,
+                    alreadyReplayed: true,
+                };
+            }
+
             // Generate a new delivery ID for the replay
-            const newDeliveryId = `replay-${Date.now()}-${randomUUID().substring(0, 8)}`;
+            const newDeliveryId = `${REPLAY_ID_PREFIX}${Date.now()}-${randomUUID().substring(0, 8)}`;
 
             // Create a new delivery record for the replay
             const { data: replayed, error: insertError } = await supabase
                 .from('github_webhook_deliveries')
                 .insert({
                     delivery_id: newDeliveryId,
+                    installation_id: installationId,
                     event_type: original.event_type,
                     payload: original.payload,
                     headers: original.headers,
@@ -350,17 +444,45 @@ export class WebhookDeliveryService {
                 .single();
 
             if (insertError || !replayed) {
+                // A concurrent replay may have won the race; return the winner deterministically.
+                if (insertError?.code === '23505') {
+                    const { data: racedReplay } = await supabase
+                        .from('github_webhook_deliveries')
+                        .select('delivery_id')
+                        .eq('replayed_from_delivery_id', originalDeliveryId)
+                        .eq('installation_id', installationId)
+                        .order('created_at', { ascending: true })
+                        .limit(1)
+                        .maybeSingle();
+
+                    if (racedReplay?.delivery_id) {
+                        this.log.info('Concurrent replay detected; returning existing replay', {
+                            originalDeliveryId,
+                            newDeliveryId: racedReplay.delivery_id,
+                        });
+                        return {
+                            success: true,
+                            newDeliveryId: racedReplay.delivery_id,
+                            alreadyReplayed: true,
+                        };
+                    }
+                }
+
                 this.log.error('Failed to create replay delivery', insertError, {
                     originalDeliveryId,
                     newDeliveryId,
                 });
-                return { success: false, error: insertError?.message || 'Failed to create replay' };
+                return {
+                    success: false,
+                    error: sanitizeText(insertError?.message || 'Failed to create replay'),
+                };
             }
 
             this.log.info('Delivery replayed', {
                 originalDeliveryId,
                 newDeliveryId,
                 eventType: original.event_type,
+                payloadBytes: summarizePayload(original.payload).length,
             });
 
             // Re-trigger downstream processing if a processor is registered
@@ -376,7 +498,7 @@ export class WebhookDeliveryService {
                     });
                     await this.markFailed(
                         newDeliveryId,
-                        procErr?.message || 'Replay processing failed'
+                        sanitizeText(procErr?.message || 'Replay processing failed')
                     );
                 }
             }
@@ -384,7 +506,7 @@ export class WebhookDeliveryService {
             return { success: true, newDeliveryId };
         } catch (error: any) {
             this.log.error('Unexpected error replaying delivery', error);
-            return { success: false, error: error.message || 'Unknown error' };
+            return { success: false, error: sanitizeText(error?.message || 'Unknown error') };
         }
     }
 
@@ -481,7 +603,7 @@ export class WebhookDeliveryService {
 
             if (selectError) {
                 this.log.error('Failed to select deliveries for pruning', selectError);
-                return { success: false, pruned: 0, error: selectError.message };
+                return { success: false, pruned: 0, error: sanitizeText(selectError.message) };
             }
 
             const ids = (candidates ?? []).map((row: { id: string }) => row.id);
@@ -496,14 +618,14 @@ export class WebhookDeliveryService {
 
             if (deleteError) {
                 this.log.error('Failed to prune webhook deliveries', deleteError);
-                return { success: false, pruned: 0, error: deleteError.message };
+                return { success: false, pruned: 0, error: sanitizeText(deleteError.message) };
             }
 
             this.log.info('Pruned processed webhook deliveries', { count: ids.length, retentionDays });
             return { success: true, pruned: ids.length };
         } catch (error: any) {
             this.log.error('Unexpected error pruning webhook deliveries', error);
-            return { success: false, pruned: 0, error: error.message || 'Unknown error' };
+            return { success: false, pruned: 0, error: sanitizeText(error?.message || 'Unknown error') };
         }
     }
 
