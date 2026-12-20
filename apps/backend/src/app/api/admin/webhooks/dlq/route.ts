@@ -123,8 +123,12 @@ export const POST = withAdminGuard(async (req: NextRequest) => {
             return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
         }
 
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return NextResponse.json({ error: 'Request body must be a JSON object' }, { status: 400 });
+        }
+
         const id = (body as Record<string, unknown>).id;
-        if (!id || typeof id !== 'string' || id.trim().length === 0) {
+        if (typeof id !== 'string' || id.trim().length === 0) {
             return NextResponse.json({ error: 'Missing required field: id' }, { status: 400 });
         }
 
@@ -140,6 +144,13 @@ export const POST = withAdminGuard(async (req: NextRequest) => {
             return NextResponse.json(
                 { error: 'Failed to reprocess DLQ entry' },
                 { status: 500 }
+            );
+        }
+
+        if (!result.success) {
+            return NextResponse.json(
+                { error: result.error ?? 'Reprocessing failed', entry: webhookDLQ.get(id) },
+                { status: 422 }
             );
         }
 

@@ -254,7 +254,10 @@ export const POST = withAdminWebhookAuth(async (req: NextRequest) => {
         }
 
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
-            return badRequest('Request body must be a valid JSON object');
+            return NextResponse.json(
+                { error: 'Request body must be a JSON object' },
+                { status: 400 }
+            );
         }
 
         const { deliveryId, replayAll, hookId } = body;
@@ -307,6 +310,20 @@ export const POST = withAdminWebhookAuth(async (req: NextRequest) => {
             );
             res.headers.set(CORRELATION_ID_HEADER, correlationId);
             return res;
+        }
+
+        if (replayAll !== undefined && typeof replayAll !== 'boolean') {
+            return NextResponse.json(
+                { error: 'replayAll must be a boolean' },
+                { status: 400 }
+            );
+        }
+
+        if (hookId !== undefined && hookId !== null && (typeof hookId !== 'number' || !Number.isFinite(hookId))) {
+            return NextResponse.json(
+                { error: 'hookId must be a number' },
+                { status: 400 }
+            );
         }
 
         // Replay a specific delivery
