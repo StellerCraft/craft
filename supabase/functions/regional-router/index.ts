@@ -11,6 +11,7 @@
 import { serve } from 'https://deno.land/std@0.208.0/http/server.ts';
 import { SUPPORTED_REGIONS, getRegionalEndpointConfig, detectRegionFromRequest } from '../_shared/regions.ts';
 import { NoHealthyRegionsError, orderHealthyEndpoints, type RegionEndpoint } from './routing-policy.ts';
+import { probeRegionHealth, resolveProbeTimeoutMs } from './region-probe.ts';
 
 interface RoutingDecision {
   targetRegion: string;
@@ -37,27 +38,14 @@ async function getRegionHealthStatus(): Promise<Map<string, boolean>> {
   const healthMap = new Map<string, boolean>();
   const endpoints = getRegionalEndpoints();
 
-  const probeTimeoutMs = parseInt(
-    Deno.env.get('REGION_HEALTH_PROBE_TIMEOUT_MS') ?? '2000',
-    10,
-  );
-  const safeTimeout = Number.isFinite(probeTimeoutMs) && probeTimeoutMs > 0 ? probeTimeoutMs : 2000;
+  const probeTimeoutMs = resolveProbeTimeoutMs(Deno.env.get('REGION_HEALTH_PROBE_TIMEOUT_MS'));
 
-  // Check health of each region in parallel
+  // Check health of each region in parallel. Each probe asks only about its own
+  // region so one slow region cannot mark the others unhealthy.
   const healthPromises = endpoints.map(async (endpoint) => {
-    try {
-      const healthCheckUrl = `${endpoint.baseUrl}/functions/v1/regional-health-check`;
-      const response = await fetch(healthCheckUrl, {
-        method: 'GET',
-        headers: { 'Accept': 'application/json' },
-        signal: AbortSignal.timeout(safeTimeout),
-      });
-
-      const data = await response.json() as { allHealthy: boolean };
-      return { region: endpoint.region, healthy: data.allHealthy ?? response.ok };
-    } catch {
-      return { region: endpoint.region, healthy: false };
-    }
+    const healthCheckUrl = `${endpoint.baseUrl}/functions/v1/regional-health-check`;
+    const healthy = await probeRegionHealth(endpoint.region, healthCheckUrl, probeTimeoutMs);
+    return { region: endpoint.region, healthy };
   });
 
   const results = await Promise.all(healthPromises);

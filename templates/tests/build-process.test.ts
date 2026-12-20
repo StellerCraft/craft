@@ -369,3 +369,43 @@ describe('Build process — negative case: broken generated file', () => {
     });
   }
 });
+
+// Diagnostic regression coverage (#1649): summarize multiple parse failures
+// without losing file locations or exposing source/config contents.
+describe('Build process — diagnostic regression matrix', () => {
+  it('reports each malformed generated file with a stable path and position', () => {
+    const result = runBuildGate('stellar-dex', [
+      { path: 'src/app/page.tsx', content: BROKEN_PAGE_TSX('stellar-dex') },
+      { path: 'src/lib/config.ts', content: BROKEN_CONFIG_TS },
+    ]);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.errors).toHaveLength(2);
+    expect(result.errors.map(({ file }) => file)).toEqual([
+      'stellar-dex/src/app/page.tsx',
+      'stellar-dex/src/lib/config.ts',
+    ]);
+    expect(result.errors.every(({ line, column, message }) => line > 0 && column > 0 && message.length > 0)).toBe(true);
+  });
+
+  it('does not include generated source contents or stack traces in diagnostics', () => {
+    const secretSentinel = 'SENSITIVE_CONFIG_SENTINEL';
+    const result = runBuildGate('stellar-dex', [
+      { path: 'src/lib/config.ts', content: `export const token = '${secretSentinel}';\nconst broken = ;` },
+    ]);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain('stellar-dex/src/lib/config.ts:');
+    expect(result.output).not.toContain(secretSentinel);
+    expect(result.output).not.toMatch(/^\s+at\s/m);
+  });
+
+  it('ignores non-TypeScript artifacts while preserving successful diagnostics', () => {
+    const result = runBuildGate('stellar-dex', [
+      { path: 'README.md', content: 'not source code' },
+      { path: 'src/app/page.tsx', content: VALID_PAGE_TSX('stellar-dex') },
+    ]);
+
+    expect(result).toEqual({ exitCode: 0, errors: [], output: 'Build gate passed.' });
+  });
+});

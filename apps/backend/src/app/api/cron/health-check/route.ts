@@ -25,6 +25,20 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function resolveBudgetMs(): number {
+    const raw = process.env.HEALTH_CHECK_BUDGET_MS;
+    if (!raw) return DEFAULT_BUDGET_MS;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+        logger.warn('Invalid HEALTH_CHECK_BUDGET_MS; falling back to default', {
+            job: JOB_NAME,
+            budgetMs: DEFAULT_BUDGET_MS,
+        });
+        return DEFAULT_BUDGET_MS;
+    }
+    return parsed;
+}
+
 function isTimeoutError(error: unknown): boolean {
     if (!error || typeof error !== 'object') return false;
     const e = error as { name?: string; code?: string; message?: string };
@@ -71,10 +85,7 @@ async function handleHealthCheck(req: NextRequest) {
             job: JOB_NAME,
         });
         const startedAt = Date.now();
-        const HEALTH_CHECK_BUDGET_MS = parsePositiveInt(
-            process.env.HEALTH_CHECK_BUDGET_MS,
-            DEFAULT_BUDGET_MS
-        );
+        const HEALTH_CHECK_BUDGET_MS = resolveBudgetMs();
         const PROVIDER_TIMEOUT_MS = parsePositiveInt(
             process.env.HEALTH_CHECK_PROVIDER_TIMEOUT_MS,
             DEFAULT_PROVIDER_TIMEOUT_MS
@@ -88,7 +99,7 @@ async function handleHealthCheck(req: NextRequest) {
             isHealthy: boolean;
             responseTime: number;
         }> = [];
-        let timedOut = false;
+        let truncated = false;
 
         do {
             const page = await withProviderTimeout(
@@ -106,6 +117,7 @@ async function handleHealthCheck(req: NextRequest) {
             await healthMonitorService.saveCheckpoint(cursor);
 
             if (Date.now() - startedAt > HEALTH_CHECK_BUDGET_MS) {
+                truncated = true;
                 logger.warn(
                     'Health-check budget exceeded; resuming from cursor on next invocation',
                     {
@@ -124,12 +136,14 @@ async function handleHealthCheck(req: NextRequest) {
             job: JOB_NAME,
             totalChecked: allResults.length,
             unhealthyCount,
+            truncated,
         });
 
         return NextResponse.json({
             success: true,
             totalChecked: allResults.length,
             unhealthyCount,
+            truncated,
             results: allResults,
             vercelCircuitState: new VercelService().breaker.currentState,
         });
@@ -161,7 +175,7 @@ async function handleHealthCheck(req: NextRequest) {
             error: error?.message || String(error),
         });
         return NextResponse.json(
-            { error: error.message || 'Health check failed' },
+            { error: 'Health check failed' },
             { status: 500 }
         );
     }

@@ -7,11 +7,25 @@ import type { StellarMockData, StellarAsset, MockTransaction, TemplateCategory }
  * Supports seedable generation for testing and template-specific data.
  * Ensures no real network access in preview scenarios.
  */
+/**
+ * Fixed deterministic reference timestamp used when no valid base timestamp
+ * is supplied. Keeps preview output stable across runs and environments.
+ */
+export const DEFAULT_MOCK_TIMESTAMP = Date.UTC(2024, 0, 1, 0, 0, 0);
+
+/**
+ * Maximum allowed timestamp offset from the base timestamp (in ms).
+ * Guards against out-of-range Date values (valid Date range is +/- 8.64e15 ms).
+ */
+const MAX_TIMESTAMP_OFFSET_MS = 8.64e15;
+
 export class MockStellarGenerator {
     private seed: number;
+    private baseTimestamp: number;
 
-    constructor(seed?: number) {
+    constructor(seed?: number, baseTimestamp?: Date | number | string) {
         this.seed = seed ?? 42;
+        this.baseTimestamp = this.normalizeTimestamp(baseTimestamp);
     }
 
     /**
@@ -19,13 +33,14 @@ export class MockStellarGenerator {
      */
     generateMockData(
         network: 'mainnet' | 'testnet',
-        category?: TemplateCategory
+        category?: TemplateCategory,
+        baseTimestamp?: Date | number | string
     ): StellarMockData {
         const isMainnet = network === 'mainnet';
 
         return {
             accountBalance: this.generateAccountBalance(isMainnet),
-            recentTransactions: this.generateTransactions(isMainnet, category),
+            recentTransactions: this.generateTransactions(isMainnet, category, baseTimestamp),
             assetPrices: this.generateAssetPrices(isMainnet),
         };
     }
@@ -47,10 +62,11 @@ export class MockStellarGenerator {
      */
     generateTransactions(
         isMainnet: boolean,
-        category?: TemplateCategory
+        category?: TemplateCategory,
+        baseTimestamp?: Date | number | string
     ): MockTransaction[] {
         const assets = this.getNetworkAssets(isMainnet);
-        const now = new Date();
+        const now = new Date(this.normalizeTimestamp(baseTimestamp));
 
         switch (category) {
             case 'dex':
@@ -308,10 +324,50 @@ export class MockStellarGenerator {
     }
 
     /**
+     * Normalize and validate a base timestamp.
+     * Accepts Date, epoch milliseconds, or ISO-8601 string.
+     * Falls back to the configured base timestamp (or the fixed deterministic
+     * default) when the input is missing, malformed, or out of range.
+     */
+    private normalizeTimestamp(input?: Date | number | string): number {
+        if (input === undefined || input === null) {
+            return this.baseTimestamp ?? DEFAULT_MOCK_TIMESTAMP;
+        }
+
+        let ms: number;
+        if (input instanceof Date) {
+            ms = input.getTime();
+        } else if (typeof input === 'number') {
+            ms = input;
+        } else if (typeof input === 'string') {
+            const trimmed = input.trim();
+            if (trimmed.length === 0) {
+                return this.baseTimestamp ?? DEFAULT_MOCK_TIMESTAMP;
+            }
+            ms = Date.parse(trimmed);
+        } else {
+            return this.baseTimestamp ?? DEFAULT_MOCK_TIMESTAMP;
+        }
+
+        if (!Number.isFinite(ms) || Math.abs(ms) > MAX_TIMESTAMP_OFFSET_MS) {
+            return this.baseTimestamp ?? DEFAULT_MOCK_TIMESTAMP;
+        }
+
+        return ms;
+    }
+
+    /**
      * Reset seed for testing purposes.
      */
     resetSeed(seed: number): void {
         this.seed = seed;
+    }
+
+    /**
+     * Reset the base timestamp for testing purposes.
+     */
+    resetBaseTimestamp(baseTimestamp?: Date | number | string): void {
+        this.baseTimestamp = this.normalizeTimestamp(baseTimestamp);
     }
 }
 

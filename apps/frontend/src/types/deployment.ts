@@ -118,6 +118,171 @@ export interface DeploymentStatusSnapshot {
   progress: DeploymentProgressMetadata;
 }
 
+/**
+ * Deterministic, user-safe status states for the deployment dashboard.
+ * These cover malformed/empty payloads, denied access, timeouts and retryable
+ * failures without surfacing internal provider payloads.
+ */
+export type DeploymentDashboardStatusState =
+  | 'idle'
+  | 'loading'
+  | 'ready'
+  | 'empty'
+  | 'malformed'
+  | 'denied'
+  | 'timeout'
+  | 'retryable_error'
+  | 'error';
+
+export interface DeploymentDashboardStatusError {
+  state: Extract<
+    DeploymentDashboardStatusState,
+    'malformed' | 'denied' | 'timeout' | 'retryable_error' | 'error'
+  >;
+  /** Safe, user-facing message. Never contains provider payloads or secrets. */
+  message: string;
+  /** Whether the caller may safely retry the request. */
+  retryable: boolean;
+  /** Optional HTTP status code from the failed request. */
+  statusCode?: number;
+}
+
+export const DEPLOYMENT_DETAIL_STATUSES: readonly DeploymentDetailStatus[] = [
+  'pending',
+  'generating',
+  'creating_repo',
+  'pushing_code',
+  'deploying',
+  'completed',
+  'failed',
+] as const;
+
+const DEPLOYMENT_DETAIL_STATUS_SET: ReadonlySet<string> = new Set(DEPLOYMENT_DETAIL_STATUSES);
+
+/**
+ * Normalizes an unknown status value into a known DeploymentDetailStatus.
+ * Returns null for empty, missing or unrecognized values so callers can
+ * render a deterministic malformed/empty state instead of crashing.
+ */
+export function normalizeDeploymentDetailStatus(value: unknown): DeploymentDetailStatus | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) {
+    return null;
+  }
+  return DEPLOYMENT_DETAIL_STATUS_SET.has(normalized)
+    ? (normalized as DeploymentDetailStatus)
+    : null;
+}
+
+/**
+ * Maps a failed status request (HTTP status code and/or error) into a
+ * deterministic, user-safe error state. Internal provider payloads are never
+ * included in the returned message.
+ */
+export function resolveDeploymentStatusError(
+  input: { statusCode?: number; timedOut?: boolean; error?: unknown } = {}
+): DeploymentDashboardStatusError {
+  const { statusCode, timedOut } = input;
+
+  if (timedOut || statusCode === 408 || statusCode === 504) {
+    return {
+      state: 'timeout',
+      message: 'The deployment status request timed out. Please try again.',
+      retryable: true,
+      statusCode,
+    };
+  }
+
+  if (statusCode === 401 || statusCode === 403) {
+    return {
+      state: 'denied',
+      message: 'You do not have permission to view this deployment status.',
+      retryable: false,
+      statusCode,
+    };
+  }
+
+  if (statusCode === 429 || (typeof statusCode === 'number' && statusCode >= 500)) {
+    return {
+      state: 'retryable_error',
+      message: 'The deployment status service is temporarily unavailable. Please try again.',
+      retryable: true,
+      statusCode,
+    };
+  }
+
+  if (statusCode === 404) {
+    return {
+      state: 'empty',
+      message: 'No deployment status was found for this deployment.',
+      retryable: false,
+      statusCode,
+    };
+  }
+
+  return {
+    state: 'error',
+    message: 'Unable to load the deployment status. Please try again.',
+    retryable: true,
+    statusCode,
+  };
+}
+
+/**
+ * Validates an unknown status snapshot payload. Returns the snapshot when it
+ * matches the contract, or null when it is malformed/empty.
+ */
+export function parseDeploymentStatusSnapshot(value: unknown): DeploymentStatusSnapshot | null {
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+  const candidate = value as Record<string, unknown>;
+  const status = normalizeDeploymentDetailStatus(candidate.status);
+  if (!status || typeof candidate.id !== 'string' || !candidate.id.trim()) {
+    return null;
+  }
+  const timestamps = candidate.timestamps;
+  if (!timestamps || typeof timestamps !== 'object') {
+    return null;
+  }
+  const ts = timestamps as Record<string, unknown>;
+  if (typeof ts.created !== 'string' || typeof ts.updated !== 'string') {
+    return null;
+  }
+  const progress = candidate.progress;
+  if (!progress || typeof progress !== 'object') {
+    return null;
+  }
+  const prog = progress as Record<string, unknown>;
+  if (
+    typeof prog.stage !== 'string' ||
+    typeof prog.percentage !== 'number' ||
+    !Number.isFinite(prog.percentage) ||
+    typeof prog.description !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    id: candidate.id,
+    status,
+    error: typeof candidate.error === 'string' ? candidate.error : null,
+    deploymentUrl: typeof candidate.deploymentUrl === 'string' ? candidate.deploymentUrl : null,
+    timestamps: {
+      created: ts.created,
+      updated: ts.updated,
+      deployed: typeof ts.deployed === 'string' ? ts.deployed : null,
+    },
+    progress: {
+      stage: prog.stage,
+      percentage: Math.min(100, Math.max(0, prog.percentage)),
+      description: prog.description,
+    },
+  };
+}
+
 export type DeploymentLogLevel = 'info' | 'warn' | 'error';
 
 export interface DeploymentLogEntry {

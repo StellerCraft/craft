@@ -81,3 +81,80 @@ export interface TemplateMetadata {
     lastUpdated: Date;
     totalDeployments: number;
 }
+
+/** Machine-readable error codes for template catalog filtering failures. */
+export type TemplateCatalogErrorCode =
+    | 'invalid_filter'
+    | 'unauthorized'
+    | 'forbidden'
+    | 'timeout'
+    | 'network'
+    | 'rate_limited'
+    | 'server_error'
+    | 'unknown';
+
+/** Error codes that indicate a transient failure and may be retried. */
+export const RETRYABLE_TEMPLATE_CATALOG_ERROR_CODES: readonly TemplateCatalogErrorCode[] = [
+    'timeout',
+    'network',
+    'rate_limited',
+    'server_error',
+] as const;
+
+/** Error codes that indicate access was denied (do not retry). */
+export const DENIED_TEMPLATE_CATALOG_ERROR_CODES: readonly TemplateCatalogErrorCode[] = [
+    'unauthorized',
+    'forbidden',
+] as const;
+
+/** Discriminated error type for template catalog filtering operations. */
+export interface TemplateCatalogError {
+    code: TemplateCatalogErrorCode;
+    message: string;
+    /** Whether the operation may be retried. */
+    retryable: boolean;
+    /** HTTP status code, when the error originated from a response. */
+    status?: number;
+    /** Suggested delay in milliseconds before retrying, when applicable. */
+    retryAfterMs?: number;
+    /** Underlying cause, kept for diagnostics (never contains secrets/PII). */
+    cause?: unknown;
+}
+
+/** Normalized, validated filter shape used by the template catalog service. */
+export interface NormalizedTemplateFilters {
+    category?: TemplateCategory;
+    blockchainType?: 'stellar';
+    /** Trimmed, non-empty full-text query (takes precedence over legacy search). */
+    q?: string;
+    /** Trimmed, non-empty legacy search term. */
+    search?: string;
+}
+
+/** Result of validating raw template filters. */
+export type TemplateFilterValidationResult =
+    | { ok: true; filters: NormalizedTemplateFilters }
+    | { ok: false; error: TemplateCatalogError };
+
+/** Type guard for TemplateCatalogError. */
+export function isTemplateCatalogError(value: unknown): value is TemplateCatalogError {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+    const candidate = value as Partial<TemplateCatalogError>;
+    return (
+        typeof candidate.code === 'string' &&
+        typeof candidate.message === 'string' &&
+        typeof candidate.retryable === 'boolean'
+    );
+}
+
+/** Returns true when the given error code is retryable. */
+export function isRetryableTemplateCatalogErrorCode(code: TemplateCatalogErrorCode): boolean {
+    return RETRYABLE_TEMPLATE_CATALOG_ERROR_CODES.includes(code);
+}
+
+/** Returns true when the given error code represents denied access. */
+export function isDeniedTemplateCatalogErrorCode(code: TemplateCatalogErrorCode): boolean {
+    return DENIED_TEMPLATE_CATALOG_ERROR_CODES.includes(code);
+}

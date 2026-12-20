@@ -98,6 +98,15 @@ export function generatePreviewCss(config: CustomizationConfig, viewport: Viewpo
 /**
  * Generate preview HTML document (simplified client-side version)
  */
+function escapeHtml(value: unknown): string {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 export function generatePreviewHtml(
     config: CustomizationConfig,
     mockData: StellarMockData,
@@ -105,20 +114,28 @@ export function generatePreviewHtml(
 ): string {
     const css = generatePreviewCss(config, viewport);
     const dimensions = VIEWPORT_DIMENSIONS[viewport];
-    
+    const appName = escapeHtml(config.branding.appName);
+    const balance = escapeHtml(mockData.accountBalance);
+    const features = escapeHtml(
+        Object.entries(config.features)
+            .filter(([, v]) => v)
+            .map(([k]) => k)
+            .join(', ')
+    );
+
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=${dimensions.width}, initial-scale=1.0">
-    <title>${config.branding.appName} - Preview</title>
+    <title>${appName} - Preview</title>
     <style>${css}</style>
 </head>
 <body>
     <div style="padding: 20px;">
-        <h1>${config.branding.appName}</h1>
-        <p>Balance: ${mockData.accountBalance} XLM</p>
-        <p>Features: ${Object.entries(config.features).filter(([,v]) => v).map(([k]) => k).join(', ')}</p>
+        <h1>${appName}</h1>
+        <p>Balance: ${balance} XLM</p>
+        <p>Features: ${features}</p>
     </div>
 </body>
 </html>`;
@@ -180,7 +197,63 @@ const TESTNET_MOCK_DATA: StellarMockData = {
 };
 
 function isCustomizationConfig(input: unknown): input is CustomizationConfig {
-    return !!input && typeof input === 'object' && 'branding' in (input as Record<string, unknown>) && 'features' in (input as Record<string, unknown>) && 'stellar' in (input as Record<string, unknown>);
+    if (!input || typeof input !== 'object') {
+        return false;
+    }
+    const candidate = input as Record<string, unknown>;
+    return (
+        !!candidate.branding &&
+        typeof candidate.branding === 'object' &&
+        !!candidate.features &&
+        typeof candidate.features === 'object' &&
+        !!candidate.stellar &&
+        typeof candidate.stellar === 'object'
+    );
+}
+
+function isTemplateLike(input: unknown): input is Template {
+    if (!input || typeof input !== 'object') {
+        return false;
+    }
+    const candidate = input as Record<string, unknown>;
+    return typeof candidate.id === 'string' && typeof candidate.name === 'string';
+}
+
+function isPlainObject(input: unknown): input is Record<string, unknown> {
+    return !!input && typeof input === 'object' && !Array.isArray(input);
+}
+
+/**
+ * Safely coerce a possibly malformed/partial saved draft into a normalized config.
+ * Unknown or malformed fields fall back to the base config so previews never throw
+ * or leak raw provider payloads.
+ */
+function coercePartialConfig(input: unknown): Partial<CustomizationConfig> | null {
+    if (!isPlainObject(input)) {
+        return null;
+    }
+
+    const result: Partial<CustomizationConfig> = {};
+
+    if (isPlainObject(input.branding)) {
+        result.branding = input.branding as unknown as CustomizationConfig['branding'];
+    }
+    if (isPlainObject(input.features)) {
+        result.features = input.features as unknown as CustomizationConfig['features'];
+    }
+    if (isPlainObject(input.stellar)) {
+        result.stellar = input.stellar as unknown as CustomizationConfig['stellar'];
+    }
+
+    return Object.keys(result).length > 0 ? result : null;
+}
+
+function safeNormalizeConfig(input: unknown, fallback: CustomizationConfig): CustomizationConfig {
+    try {
+        return normalizeDraftConfig(input as CustomizationConfig);
+    } catch {
+        return fallback;
+    }
 }
 
 export function buildDefaultConfigFromTemplate(template: Template): CustomizationConfig {
@@ -259,28 +332,47 @@ export class PreviewService {
         secondParam?: ViewportClass | Partial<CustomizationConfig> | null
     ): PreviewConfig | PreviewData {
         const isConfigInput = isCustomizationConfig(templateOrConfig);
+        const isTemplateInput = !isConfigInput && isTemplateLike(templateOrConfig);
 
         // Detect if this is being called with the new viewport-aware signature
         const isViewportParam = typeof secondParam === 'string' && VIEWPORT_CLASSES.includes(secondParam as ViewportClass);
 
-        const base = isConfigInput
-            ? templateOrConfig
-            : buildDefaultConfigFromTemplate(templateOrConfig as Template);
+        // Malformed/empty template or config input falls back to a safe default config
+        // instead of throwing or leaking raw provider payloads.
+        let base: CustomizationConfig;
+        if (isConfigInput) {
+            base = safeNormalizeConfig(templateOrConfig, DEFAULT_CONFIG);
+        } else if (isTemplateInput) {
+            try {
+                base = buildDefaultConfigFromTemplate(templateOrConfig as Template);
+            } catch {
+                base = DEFAULT_CONFIG;
+            }
+        } else {
+            base = DEFAULT_CONFIG;
+        }
 
         const viewport: ViewportClass = isViewportParam ? (secondParam as ViewportClass) : 'desktop';
-        const savedConfig = !isViewportParam ? (secondParam as Partial<CustomizationConfig> | null | undefined) : null;
+        const rawSavedConfig = !isViewportParam ? secondParam : null;
+        const savedConfig = coercePartialConfig(rawSavedConfig);
 
-        const merged = normalizeDraftConfig(
+        const merged = safeNormalizeConfig(
             savedConfig
                 ? {
                       branding: { ...base.branding, ...(savedConfig.branding ?? {}) },
                       features: { ...base.features, ...(savedConfig.features ?? {}) },
                       stellar: { ...base.stellar, ...(savedConfig.stellar ?? {}) },
                   }
-                : base
+                : base,
+            base
         );
 
-        const validation = validateCustomizationConfig(merged);
+        let validation: { valid: boolean; errors: ValidationError[] };
+        try {
+            validation = validateCustomizationConfig(merged);
+        } catch {
+            validation = { valid: false, errors: [] };
+        }
 
         // If called with viewport parameter, return PreviewData
         if (isViewportParam || (isConfigInput && savedConfig === null && secondParam !== undefined)) {
@@ -308,9 +400,21 @@ export class PreviewService {
             }
         }
 
-        const templateId = isConfigInput ? 'custom-preview' : (templateOrConfig as Template).id;
-        const templateName = isConfigInput ? 'Customization Preview' : (templateOrConfig as Template).name;
-        const previewImageUrl = isConfigInput ? '' : (templateOrConfig as Template).previewImageUrl;
+        const templateId = isConfigInput
+            ? 'custom-preview'
+            : isTemplateInput
+              ? (templateOrConfig as Template).id
+              : 'default-preview';
+        const templateName = isConfigInput
+            ? 'Customization Preview'
+            : isTemplateInput
+              ? (templateOrConfig as Template).name
+              : 'Default Preview';
+        const previewImageUrl = isConfigInput
+            ? ''
+            : isTemplateInput
+              ? ((templateOrConfig as Template).previewImageUrl ?? '')
+              : '';
 
         return {
             templateId,
@@ -348,18 +452,28 @@ export class PreviewService {
     }
 
     applyUpdate(current: CustomizationConfig, patch: Partial<CustomizationConfig>): PreviewUpdateResult {
-        const updated = normalizeDraftConfig({
-            branding: { ...current.branding, ...(patch.branding ?? {}) },
-            features: { ...current.features, ...(patch.features ?? {}) },
-            stellar: { ...current.stellar, ...(patch.stellar ?? {}) },
-        });
+        const safeCurrent = safeNormalizeConfig(current, DEFAULT_CONFIG);
+        const safePatch = coercePartialConfig(patch) ?? {};
+        const updated = safeNormalizeConfig(
+            {
+                branding: { ...safeCurrent.branding, ...(safePatch.branding ?? {}) },
+                features: { ...safeCurrent.features, ...(safePatch.features ?? {}) },
+                stellar: { ...safeCurrent.stellar, ...(safePatch.stellar ?? {}) },
+            },
+            safeCurrent
+        );
 
-        const validation = validateCustomizationConfig(updated);
+        let validation: { valid: boolean; errors: ValidationError[] };
+        try {
+            validation = validateCustomizationConfig(updated);
+        } catch {
+            validation = { valid: false, errors: [] };
+        }
 
         return {
-            previous: current,
+            previous: safeCurrent,
             updated,
-            changedFields: diffConfigs(current, updated),
+            changedFields: diffConfigs(safeCurrent, updated),
             isValid: validation.valid,
             validationErrors: validation.errors,
         };
@@ -371,11 +485,16 @@ export class PreviewService {
     }
 
     private mergeCustomization(current: CustomizationConfig, changes: DeepPartial<CustomizationConfig>): CustomizationConfig {
-        return normalizeDraftConfig({
-            branding: { ...current.branding, ...(changes.branding ?? {}) },
-            features: { ...current.features, ...(changes.features ?? {}) },
-            stellar: { ...current.stellar, ...(changes.stellar ?? {}) },
-        });
+        const safeCurrent = safeNormalizeConfig(current, DEFAULT_CONFIG);
+        const safeChanges = coercePartialConfig(changes) ?? {};
+        return safeNormalizeConfig(
+            {
+                branding: { ...safeCurrent.branding, ...(safeChanges.branding ?? {}) },
+                features: { ...safeCurrent.features, ...(safeChanges.features ?? {}) },
+                stellar: { ...safeCurrent.stellar, ...(safeChanges.stellar ?? {}) },
+            },
+            safeCurrent
+        );
     }
 
     private detectChangedFields(current: CustomizationConfig, changes: DeepPartial<CustomizationConfig>): string[] {

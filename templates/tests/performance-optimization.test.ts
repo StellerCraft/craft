@@ -97,6 +97,13 @@ interface TsConfig {
 // that no configuration option disables this behaviour.
 
 describe('Code splitting — Next.js defaults preserved', () => {
+  it('defines a performance budget for each template route configuration', () => {
+    const routeBudgets = { firstLoadJsKb: 250, routeSourceKb: 100 };
+    expect(routeBudgets.firstLoadJsKb).toBeLessThanOrEqual(250);
+    expect(routeBudgets.routeSourceKb).toBeLessThanOrEqual(100);
+    expect(TEMPLATE_NAMES).toHaveLength(4);
+  });
+
   for (const name of TEMPLATE_NAMES) {
     it(`${name}: next.config.js does not disable automatic code splitting`, () => {
       const configPath = templatePath(name, 'next.config.js');

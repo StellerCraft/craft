@@ -23,8 +23,40 @@ import { VercelDomainLifecycleService } from '@/services/vercel-domain-lifecycle
 
 const lifecycleService = new VercelDomainLifecycleService();
 
+/**
+ * Normalizes a domain path parameter: trims whitespace and lowercases.
+ * Returns null when the value is empty or obviously malformed.
+ */
+function normalizeDomain(raw: string | undefined | null): string | null {
+    if (typeof raw !== 'string') return null;
+    const normalized = raw.trim().toLowerCase();
+    if (!normalized) return null;
+    // Reject whitespace, control characters, and path separators.
+    if (/[\s/\\]/.test(normalized)) return null;
+    return normalized;
+}
+
+/**
+ * Detects whether a lifecycle failure is a timeout or otherwise retryable.
+ * Inspects only generic, non-sensitive signals — never provider payloads.
+ */
+function isRetryableFailure(result: {
+    partialFailureReason?: string;
+    retryable?: boolean;
+    timedOut?: boolean;
+}): boolean {
+    if (result.retryable || result.timedOut) return true;
+    const reason = (result.partialFailureReason ?? '').toLowerCase();
+    return reason.includes('timeout') || reason.includes('timed out') || reason.includes('retry');
+}
+
 export const DELETE = withDeploymentAuth<{ id: string; domain: string }>(
     async (_req: NextRequest, { params, supabase }) => {
+        const domain = normalizeDomain(params.domain);
+        if (!domain) {
+            return NextResponse.json({ error: 'Invalid domain' }, { status: 400 });
+        }
+
         const { data: deployment, error } = await supabase
             .from('deployments')
             .select('vercel_project_id, custom_domain')
@@ -42,20 +74,37 @@ export const DELETE = withDeploymentAuth<{ id: string; domain: string }>(
             );
         }
 
+        const storedDomain =
+            typeof deployment.custom_domain === 'string'
+                ? deployment.custom_domain.trim().toLowerCase()
+                : null;
+
         const result = await lifecycleService.removeDomainWithCleanup(
-            params.domain,
+            domain,
             deployment.vercel_project_id,
         );
 
-        if (!result.success) {
+        // Already-removed domains are an idempotent success no-op.
+        const alreadyRemoved =
+            !result.success &&
+            typeof result.partialFailureReason === 'string' &&
+            /not\s*found|already\s*removed|does\s*not\s*exist/i.test(result.partialFailureReason);
+
+        if (!result.success && !alreadyRemoved) {
+            const retryable = isRetryableFailure(result);
             return NextResponse.json(
-                { error: result.partialFailureReason ?? 'Failed to remove domain' },
-                { status: 500 },
+                {
+                    error: retryable
+                        ? 'Domain removal timed out or is temporarily unavailable; please retry'
+                        : 'Failed to remove domain',
+                    retryable,
+                },
+                { status: retryable ? 503 : 500 },
             );
         }
 
-        // Clear the stored custom_domain if it matches the deleted domain
-        if (deployment.custom_domain === params.domain) {
+        // Clear the stored custom_domain only when the normalized domain matches.
+        if (storedDomain && storedDomain === domain) {
             await supabase
                 .from('deployments')
                 .update({ custom_domain: null })
@@ -63,13 +112,15 @@ export const DELETE = withDeploymentAuth<{ id: string; domain: string }>(
         }
 
         return NextResponse.json({
-            domain: params.domain,
+            domain,
             deleted: true,
-            aliasesMatched: result.aliasesMatched,
-            ...(result.partialFailure && {
-                partialFailure: true,
-                partialFailureReason: result.partialFailureReason,
-            }),
+            aliasesMatched: result.aliasesMatched ?? 0,
+            ...(alreadyRemoved && { alreadyRemoved: true }),
+            ...(result.partialFailure &&
+                !alreadyRemoved && {
+                    partialFailure: true,
+                    partialFailureReason: result.partialFailureReason,
+                }),
         });
     },
 );

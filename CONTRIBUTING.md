@@ -59,6 +59,14 @@ Several backend middleware modules read tunable behavior from environment
 variables or module-level constants. This section is the single reference
 for all of them; each source file below points back here.
 
+The runtime limit, alerting and Vercel circuit breaker variables
+(`IDEMPOTENCY_TTL_MS`, `IDEMPOTENCY_MAX_ENTRIES`, `IDEMPOTENCY_SWEEP_MS`,
+`RATE_LIMIT_SWEEP_INTERVAL`, `SHUTDOWN_DRAIN_TIMEOUT_MS`,
+`SLACK_WEBHOOK_URL`, `ADMIN_EMAIL`, `SCOPE_VALIDATION_CACHE_TTL_MS`,
+`VERCEL_CB_FAILURE_THRESHOLD`, `VERCEL_CB_RESET_TIMEOUT_MS`) are documented
+with their defaults and units (milliseconds where applicable) in the root
+`.env.example`.
+
 ### `RATE_LIMIT_DISABLED`
 
 - **Read by:** `apps/backend/src/lib/api/with-rate-limit.ts`, `apps/backend/src/lib/api/tier-rate-limit.ts`
