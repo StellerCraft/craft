@@ -347,12 +347,33 @@ export interface PaymentRequest {
     memo?: string;
 }
 
+export const MAX_MEMO_BYTES = 28;
+const memoEncoder = new TextEncoder();
+
+export function validateMemo(memo: unknown): string | undefined {
+    if (memo === undefined) {
+        return undefined;
+    }
+    if (typeof memo !== 'string') {
+        throw new Error('Memo must be a string');
+    }
+    if (memo.length === 0) {
+        return undefined;
+    }
+    if (memoEncoder.encode(memo).length > MAX_MEMO_BYTES) {
+        throw new Error('Memo must be at most ' + MAX_MEMO_BYTES + ' UTF-8 bytes');
+    }
+    return memo;
+}
+
 export async function sendPayment(
     sourceKeypair: StellarSdk.Keypair,
     request: PaymentRequest
 ): Promise<StellarSdk.Horizon.HorizonApi.SubmitTransactionResponse> {
+    // Validate before network I/O so invalid memos fail deterministically.
+    const memo = validateMemo(request.memo);
     const account = await server.loadAccount(sourceKeypair.publicKey());
-    const tx = new StellarSdk.TransactionBuilder(account, {
+    const builder = new StellarSdk.TransactionBuilder(account, {
         fee: StellarSdk.BASE_FEE,
         networkPassphrase,
     })
@@ -363,9 +384,13 @@ export async function sendPayment(
                 amount: request.amount,
             })
         )
-        .setTimeout(30)
-        .build();
+        .setTimeout(30);
 
+    if (memo !== undefined) {
+        builder.addMemo(StellarSdk.Memo.text(memo));
+    }
+
+    const tx = builder.build();
     tx.sign(sourceKeypair);
     return server.submitTransaction(tx);
 }

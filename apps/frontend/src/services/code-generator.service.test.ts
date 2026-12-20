@@ -376,6 +376,15 @@ describe('CodeGeneratorService', () => {
             const content = getFile(svc.generate(makeRequest('payment-gateway', makeConfig())).generatedFiles, 'src/lib/payment.ts');
             expect(content).toContain("from 'stellar-sdk'");
         });
+
+        it('payment.ts validates and attaches an optional memo', () => {
+            const content = getFile(svc.generate(makeRequest('payment-gateway', makeConfig())).generatedFiles, 'src/lib/payment.ts');
+            expect(content).toContain('MAX_MEMO_BYTES = 28');
+            expect(content).toContain('validateMemo');
+            expect(content).toContain('Memo must be a string');
+            expect(content).toContain('builder.addMemo(StellarSdk.Memo.text(memo))');
+            expect(content).toContain("if (memo !== undefined)");
+        });
     });
 
     // ── Template family: asset-issuance ───────────────────────────────────────

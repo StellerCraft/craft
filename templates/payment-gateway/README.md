@@ -32,3 +32,12 @@ Copy `.env.example` to `.env.local` and fill in the placeholders:
 | `NEXT_PUBLIC_PAYMENT_ASSET_CODE` | Asset code accepted for payments |
 | `NEXT_PUBLIC_PAYMENT_ASSET_ISSUER` | Issuer account of the payment asset |
 | `NEXT_PUBLIC_MERCHANT_PUBLIC_KEY` | Public key of the merchant receiving payments |
+
+## Payment Memos
+
+The generated `src/lib/payment.ts` helper accepts an optional `memo` on `PaymentRequest`.
+
+- `memo` is attached to the transaction as a Stellar text memo (`Memo.text`).
+- Omitting `memo` or passing an empty string sends the payment without a memo.
+- Memos must be strings of at most 28 UTF-8 bytes; other values are rejected before any Horizon request is made.
+- The helper does not retry failed submissions automatically; callers should inspect the error and retry with a fresh `PaymentRequest` when appropriate.
