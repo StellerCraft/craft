@@ -1,91 +1,67 @@
-# Vercel Domain Alias Lifecycle Management with DNS Automation
+# Vercel Domain Lifecycle
 
-**Issue:** #652  
-**Feature:** Automated domain lifecycle management for Vercel projects  
-**Status:** ✅ Implemented
+This document describes how custom domains are attached to, verified on, and removed from Vercel, and how duplicate domain records are handled.
 
 ## Overview
 
-The Vercel Domain Lifecycle Management system automates the complete lifecycle of custom domain aliases on Vercel projects, from initial DNS configuration through verification to cleanup. The system handles partial failures gracefully and provides structured results for all operations.
+Domain operations flow through the backend domain service, which wraps the Vercel Domains API. The service is responsible for:
 
-## Architecture
+- Validating domain input before any provider call.
+- Attaching a domain to a project.
+- Verifying ownership via DNS records.
+- Removing a domain from a project.
 
-### Service Layer
+## Duplicate domain records
 
-```
-VercelDomainLifecycleService
-├── addDomainWithDns()         → Register domain + generate DNS instructions
-├── verifyDnsPropagation()     → Check DNS propagation + TLS certificate
-├── removeDomainWithCleanup()  → Remove domain + clean up aliases
-└── getDnsRecords()            → Generate DNS records (pure function)
-```
+A duplicate domain record occurs when a domain already exists on the Vercel account or project and an attach/verify operation is attempted again. The service must handle this deterministically instead of surfacing a raw provider error.
 
-### Dependencies
+### Expected behavior
 
-- **VercelService**: Core Vercel API integration (circuit breaker, auth, error handling)
-- **DNS Configuration**: Generates provider-specific DNS instructions
-- **Domain Verification**: TXT/CNAME verification via Node.js `dns.promises`
+- **Idempotent attach**: If the domain is already attached to the same project, the operation succeeds without creating a second record.
+- **Conflict on different project**: If the domain is attached to a different project, the request fails with a `409 Conflict` and a stable, user-safe error code (for example `DOMAIN_ALREADY_IN_USE`).
+- **Malformed input**: Invalid domain names are rejected with `400 Bad Request` before any provider call.
+- **Denied access**: Missing or insufficient authorization returns `403 Forbidden` without leaking provider details.
+- **Timeout / retry**: Provider timeouts are mapped to `504 Gateway Timeout`. Retries are safe because attach and verify are idempotent; callers may retry with backoff.
 
-### Design Principles
+### Error responses
 
-1. **Zero modifications to VercelService** — lifecycle service delegates to existing methods
-2. **Structured results, not exceptions** — domain-level errors return `{ success: false, error: "..." }`
-3. **Partial failure handling** — cleanup errors are surfaced, not thrown
-4. **Dependency injection** — narrow `VercelDomainClient` interface for testability
+Error responses must not include raw Vercel payloads, tokens, or internal identifiers. Return a stable error code and a short human-readable message only.
 
-## Domain Lifecycle Phases
+## HTTPS provisioning state
 
-### 1. ADD — Register Domain with DNS Instructions
+HTTPS provisioning is tracked per domain as a small, explicit state machine so that edge cases are handled deterministically rather than inferred from raw provider responses.
 
-**Method:** `addDomainWithDns(domain: string, projectId: string)`
+### States
 
-**Flow:**
-1. Call Vercel API to register the domain on the project
-2. Vercel begins TLS certificate provisioning immediately
-3. Generate DNS records based on domain type:
-   - **Apex domains** (e.g., `example.com`) → A + AAAA records
-   - **Subdomains** (e.g., `app.example.com`) → CNAME record
-4. Generate provider-specific instructions (Cloudflare, Namecheap, GoDaddy, Route 53)
+- `pending`: The domain is attached and verification has been requested, but no certificate has been issued yet.
+- `provisioning`: A certificate request is in flight with the provider.
+- `active`: The certificate is issued and HTTPS is serving traffic.
+- `failed`: Provisioning failed terminally (for example, DNS never resolved or the provider rejected the request).
+- `unknown`: The provider returned an unrecognized or empty state; treated as non-terminal and retried.
 
-**DNS Records:**
+### Edge case handling
 
-| Domain Type | Record Type | Host | Value | TTL |
-|-------------|-------------|------|-------|-----|
-| Apex | A | @ | 76.76.21.21 | 3600 |
-| Apex | AAAA | @ | 2606:4700:4700::1111 | 3600 |
-| Subdomain | CNAME | subdomain | cname.vercel-dns.com | 3600 |
+- **Empty state**: An empty or missing provider state is normalized to `unknown`, never treated as `active`.
+- **Malformed state**: Unrecognized provider values are normalized to `unknown` and logged with the domain name and error code only.
+- **Denied access**: Authorization is checked before reading or mutating provisioning state; insufficient access returns `403 Forbidden` without exposing provider details.
+- **Timeout**: Provider timeouts during provisioning are mapped to `504 Gateway Timeout` and leave the state unchanged so the operation can be retried.
+- **Retry**: Transitions from `pending`, `provisioning`, and `unknown` are retryable and idempotent. `active` is terminal for provisioning; `failed` requires an explicit re-request rather than an automatic retry.
+- **Success**: Only a confirmed provider certificate state transitions to `active`.
 
-**Result:**
-```typescript
-interface AddDomainWithDnsResult {
-  success: boolean;
-  domain: string;
-  dnsRecords: DnsRecord[];
-  providerInstructions: ProviderInstruction[];
-  verificationRequirements?: DomainVerification[];
-  error?: string;
-}
-```
+### Error responses
 
-**Example:**
-```typescript
-const result = await vercelDomainLifecycle.addDomainWithDns(
-  'app.example.com',
-  'prj_abc123'
-);
+Provisioning errors follow the same contract as duplicate-record errors: a stable error code and a short human-readable message only, with no raw provider payloads, tokens, or internal identifiers.
 
-if (result.success) {
-  console.log('DNS Records:', result.dnsRecords);
-  console.log('Instructions:', result.providerInstructions);
-  // Display DNS setup instructions to user
-} else {
-  console.error('Failed to add domain:', result.error);
-}
-```
+## Logging
 
-### 2. VERIFY — Check DNS Propagation and TLS Certificate
+- Never log domain verification tokens, API tokens, or full provider responses.
+- Log the domain name and error code at most; redact anything else.
 
-**Method:** `verifyDnsPropagation(domain: string, projectId: string)`
+## Rollback
+
+Domain attach/remove operations are reversible: removing a domain from the project restores the prior state. No data migration is required for duplicate-record handling or HTTPS provisioning state normalization.
+
+## DNS propagation verification
 
 **Flow:**
 1. Call Vercel's domain verification endpoint to check DNS ownership
@@ -298,5 +274,3 @@ VERCEL_CB_RESET_TIMEOUT_MS=30000   # Cooldown period (30 seconds)
 **States:**
 - `CLOSED` — Normal operation
 - `OPEN` — Fa
-
-/* … truncated 9755 chars — edit only what you need near the top … */

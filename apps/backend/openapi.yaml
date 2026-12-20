@@ -9,123 +9,82 @@ info:
     short-lived and expire; clients must handle expiry by requesting a fresh
     portal session.
 paths:
-  /customizations/validate:
+  /templates:
+    get:
+      summary: List templates
+      description: Returns all templates as a plain array. Pagination parameters are not supported.
+      operationId: listTemplates
+      tags:
+        - Templates
+      responses:
+        '200':
+          description: A list of templates
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Template'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /domains:
     post:
-      summary: Validate customization input
-      operationId: validateCustomization
+      summary: Add a custom domain
+      description: |
+        Registers a custom domain for the authenticated account. Domain names are
+        normalized (lowercased, trailing dot removed) before validation. Duplicate
+        domain records are rejected with `409 Conflict`; malformed domain names
+        return `422 Unprocessable Entity`.
+      operationId: createDomain
+      tags:
+        - Domains
       requestBody:
         required: false
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CustomizationValidationRequest'
+              type: object
+              required:
+                - domain
+              properties:
+                domain:
+                  type: string
+                  description: Custom domain name (e.g. `example.com`).
       responses:
-        '200':
-          description: Validation succeeded.
+        '201':
+          description: Domain created
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CustomizationValidationSuccess'
-        '400':
-          description: >-
-            Malformed or invalid input. Returned for empty payloads, missing
-            required fields, or schema violations. The response is deterministic
-            and does not echo raw provider payloads.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CustomizationError'
-              example:
-                error:
-                  code: INVALID_INPUT
-                  message: Customization input is invalid.
-                  retryable: false
-                  details:
-                    - field: name
-                      issue: required
+                $ref: '#/components/schemas/Domain'
         '401':
-          description: >-
-            Authentication required or credentials rejected. No credential
-            material is ever included in the response.
+          description: Unauthorized.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CustomizationError'
-              example:
-                error:
-                  code: UNAUTHENTICATED
-                  message: Authentication is required.
-                  retryable: false
-        '403':
-          description: >-
-            Access denied. The caller is authenticated but not authorized to
-            validate customizations for the requested resource.
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflict - a domain record with this name already exists.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CustomizationError'
-              example:
-                error:
-                  code: FORBIDDEN
-                  message: You do not have access to this customization.
-                  retryable: false
-        '408':
-          description: >-
-            Validation timed out. The response is retryable and contains no
-            internal provider payloads.
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Unprocessable entity - malformed or invalid domain name.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CustomizationError'
-              example:
-                error:
-                  code: TIMEOUT
-                  message: Customization validation timed out.
-                  retryable: true
-        '429':
-          description: >-
-            Rate limited. Retry after the interval indicated by Retry-After.
-          headers:
-            Retry-After:
-              description: Seconds to wait before retrying.
-              schema:
-                type: integer
-                minimum: 0
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CustomizationError'
-              example:
-                error:
-                  code: RATE_LIMITED
-                  message: Too many requests. Please retry later.
-                  retryable: true
-        '500':
-          description: >-
-            Unexpected server error. The response is normalized and never
-            exposes internal provider payloads, stack traces, or PII.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CustomizationError'
-              example:
-                error:
-                  code: INTERNAL_ERROR
-                  message: An unexpected error occurred.
-                  retryable: true
-        '503':
-          description: >-
-            Upstream dependency unavailable. The response is retryable and
-            contains no internal provider payloads.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CustomizationError'
-              example:
-                error:
-                  code: SERVICE_UNAVAILABLE
-                  message: Customization validation is temporarily unavailable.
-                  retryable: true
+                $ref: '#/components/schemas/ErrorResponse'
   /billing/portal:
     post:
       summary: Create a Stripe billing portal session
@@ -187,210 +146,234 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-  /cron/notifications:
-    post:
-      summary: Dispatch scheduled notifications
-      description: |
-        Cron-only endpoint. Requires a Bearer token in the `Authorization`
-        header whose value matches the server's `CRON_SECRET` environment
-        variable. Authentication is enforced by `withCronAuth`; requests with a
-        missing or invalid token are rejected with `401`.
-      operationId: cronNotifications
-      tags:
-        - Cron
-      security:
-        - cronBearer: []
-      responses:
-        '200':
-          description: Notifications dispatched successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '401':
-          description: |
-            Unauthorized - the `Authorization` header is missing, malformed, or
-            does not match `CRON_SECRET`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-              example:
-                error: 'Unauthorized: invalid or missing cron signature'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /cron/encryption-key-rotation:
-    post:
-      summary: Rotate encryption keys
-      description: |
-        Cron-only endpoint that rotates encryption keys. Requires a Bearer token
-        in the `Authorization` header whose value matches the server's
-        `CRON_SECRET` environment variable. Authentication is enforced by
-        `withCronAuth`; requests with a missing or invalid token are rejected
-        with `401`.
-
-        Rotation is idempotent and safe to retry. When no rotation is due, the
-        endpoint returns `200` with `rotated: false`. Malformed rotation input
-        returns `400`; a rotation that exceeds the configured timeout returns
-        `504` and may be retried.
-      operationId: cronEncryptionKeyRotation
-      tags:
-        - Cron
-      security:
-        - cronBearer: []
-      responses:
-        '200':
-          description: Rotation completed or no rotation was due
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                  - rotated
-                properties:
-                  rotated:
-                    type: boolean
-                    description: Whether a key rotation was performed.
-        '400':
-          description: Malformed rotation request or invalid rotation parameters.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '401':
-          description: |
-            Unauthorized - the `Authorization` header is missing, malformed, or
-            does not match `CRON_SECRET`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-              example:
-                error: 'Unauthorized: invalid or missing cron signature'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '504':
-          description: Rotation timed out; the operation is safe to retry.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /branding/upload:
-    post:
-      summary: Upload a branding asset
-      description: |
-        Uploads a branding asset (logo, favicon, etc.). The request body is
-        limited to 2 MB (`MAX_BRANDING_UPLOAD_BYTES`), enforced server-side.
-        Accepted file types: `image/png`, `image/jpeg`, `image/svg+xml`, `image/webp`.
-      operationId: uploadBrandingAsset
-      tags:
-        - Branding
-      responses:
-        '200':
-          description: Cleanup completed successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '401':
-          description: |
-            Unauthorized - the `Authorization` header is missing, malformed, or
-            does not match `CRON_SECRET`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-              example:
-                error: 'Unauthorized: invalid or missing cron signature'
-        '422':
-          description: Unprocessable entity - unsupported file type or invalid payload.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /admin/analytics/metadata:
+  /domains/{domain}/https:
     get:
-      summary: Get admin analytics metadata
+      summary: Get HTTPS provisioning state for a domain
       description: |
-        Returns analytics metadata for the admin dashboard. Requires an
-        authenticated admin session; requests without admin authorization are
-        rejected with `401` or `403`. Malformed query parameters return `400`.
-        If the metadata provider times out, the endpoint returns `504` and the
-        request may be retried. Internal provider payloads and PII are never
-        included in responses or logs.
-      operationId: getAdminAnalyticsMetadata
+        Returns the current HTTPS provisioning state for a custom domain. States
+        are `pending`, `provisioning`, `active`, `failed`, and `expired`. A
+        `failed` state includes a sanitized `errorCode` (never raw provider
+        payloads or credentials) and may be retried via the POST endpoint.
+      operationId: getDomainHttpsState
       tags:
-        - Admin
-      security:
-        - adminSession: []
+        - Domains
       parameters:
-        - name: range
-          in: query
-          required: false
-          description: Optional analytics time range (e.g. `7d`, `30d`, `90d`).
+        - name: domain
+          in: path
+          required: true
+          description: Normalized custom domain name.
           schema:
             type: string
-            enum:
-              - 7d
-              - 30d
-              - 90d
       responses:
         '200':
-          description: Analytics metadata
+          description: Current HTTPS provisioning state
           content:
             application/json:
               schema:
-                type: object
-                required:
-                  - range
-                  - metrics
-                properties:
-                  range:
-                    type: string
-                    description: Resolved analytics range.
-                  metrics:
-                    type: array
-                    items:
-                      type: string
-                    description: Available metric identifiers.
-        '400':
-          description: Malformed analytics metadata request or invalid parameters.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/HttpsProvisioningState'
         '401':
-          description: Unauthorized - missing or invalid admin session.
+          description: Unauthorized
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Forbidden - authenticated user lacks admin access.
+          description: Forbidden - the domain does not belong to the authenticated account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found - no domain record exists for this name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Unprocessable entity - malformed domain name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      summary: Retry HTTPS provisioning for a domain
+      description: |
+        Requests (re)provisioning of HTTPS for a custom domain. Retrying is only
+        permitted when the current state is `failed` or `expired`; retries while
+        `pending` or `provisioning` return `409 Conflict`. A retry that times out
+        upstream returns `504 Gateway Timeout` and leaves the state as `failed`
+        so it can be retried again.
+      operationId: retryDomainHttpsProvisioning
+      tags:
+        - Domains
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: Normalized custom domain name.
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Provisioning retry accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HttpsProvisioningState'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden - the domain does not belong to the authenticated account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found - no domain record exists for this name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflict - provisioning is already pending or in progress.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Unprocessable entity - malformed domain name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '504':
-          description: Analytics metadata provider timed out; the request is safe to retry.
+          description: Gateway timeout - upstream provisioning timed out; state remains retryable.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /checkout/sessions:
+    post:
+      summary: Create a Stripe checkout session
+      description: |
+        Creates a Stripe Checkout session for the authenticated account. The
+        request is idempotent: clients may supply an `Idempotency-Key` header
+        (or the optional `idempotencyKey` body field) to safely retry the same
+        checkout attempt. Replaying a request with the same key returns the
+        original session instead of creating a duplicate. A concurrent request
+        with the same key while the first is still in flight returns
+        `409 Conflict`. Malformed input returns `422 Unprocessable Entity`.
+        Upstream Stripe timeouts return `504 Gateway Timeout` and are safe to
+        retry with the same key. Responses never include Stripe secrets or raw
+        provider payloads.
+      operationId: createCheckoutSession
+      tags:
+        - Checkout
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: |
+            Client-generated idempotency key used to deduplicate checkout
+            session creation. Replaying the same key returns the original
+            session; concurrent duplicates return `409 Conflict`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - priceId
+              properties:
+                priceId:
+                  type: string
+                  description: Stripe price identifier for the checkout item.
+                quantity:
+                  type: integer
+                  minimum: 1
+                  default: 1
+                  description: Number of units to purchase.
+                idempotencyKey:
+                  type: string
+                  maxLength: 255
+                  description: Optional idempotency key (alternative to the header).
+      responses:
+        '201':
+          description: Checkout session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutSession'
+        '200':
+          description: Replayed idempotent request - returns the original session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutSession'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden - the account is not permitted to create checkout sessions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflict - a checkout session with this idempotency key is already in progress.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Unprocessable entity - malformed or invalid checkout input.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: Gateway timeout - upstream Stripe request timed out; safe to retry with the same idempotency key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /cron/cleanup:
+    post:
+      summary: Run scheduled cleanup
+      description: |
+        Cron-only e
+
+/* … truncated 5160 chars — edit only what you need near the top … */
 components:
   securitySchemes:
     bearerAuth:
