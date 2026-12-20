@@ -11,7 +11,9 @@
  *   — missing username when connecting → 400
  *   — invalid JSON body → 400
  *   — DB update error → 500
- *   — edge cases: empty/malformed username, denied access, timeout, retry
+ *   — partial GitHub setup edge cases (#1566): empty/whitespace username,
+ *     malformed username, non-boolean connected flag, denied access,
+ *     timeout, and retry after transient failure
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -175,6 +177,104 @@ describe('PATCH /api/auth/github-connection', () => {
     });
 });
 
+// ── Issue #1566 — Partial GitHub Setup Edge Case Tests ───────────────────────
+//
+// Covers the partial-setup path where a user has begun connecting GitHub but the
+// request is incomplete, malformed, unauthorized, slow, or must be retried.
+// Invariants:
+// 1. Incomplete/malformed payloads are rejected with 400 and never write to the DB.
+// 2. Unauthenticated requests are denied with 401 and never write to the DB.
+// 3. A timeout/transient failure surfaces as 500 without leaking provider payloads.
+// 4. A retry after a transient failure converges to a successful connected state.
+
+describe('PATCH /api/auth/github-connection — Partial GitHub setup edge cases (#1566)', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockGetUser.mockResolvedValue({ data: { user: MOCK_USER }, error: null });
+        mockUpdate.mockResolvedValue({ error: null });
+    });
+
+    async function handler() {
+        const { PATCH } = await import('./route');
+        return PATCH;
+    }
+
+    it('rejects an empty username when connecting (partial setup)', async () => {
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: true, username: '' }), { params: {} } as never);
+
+        expect(res.status).toBe(400);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects a whitespace-only username when connecting', async () => {
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: true, username: '   ' }), { params: {} } as never);
+
+        expect(res.status).toBe(400);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects a malformed username when connecting', async () => {
+        const PATCH = await handler();
+        const res = await PATCH(
+            makeRequest({ connected: true, username: 'not a valid username!!' }),
+            { params: {} } as never,
+        );
+
+        expect(res.status).toBe(400);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects a non-boolean connected flag', async () => {
+        const PATCH = await handler();
+        const res = await PATCH(
+            makeRequest({ connected: 'yes', username: 'octocat' }),
+            { params: {} } as never,
+        );
+
+        expect(res.status).toBe(400);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('denies access when the user is not authenticated', async () => {
+        mockGetUser.mockResolvedValue({ data: { user: null }, error: null });
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: true, username: 'octocat' }), { params: {} } as never);
+
+        expect(res.status).toBe(401);
+        expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('returns 500 on a timeout without leaking provider payloads', async () => {
+        mockUpdate.mockResolvedValue({
+            error: { message: 'timeout', details: 'internal-provider-payload' },
+        });
+        const PATCH = await handler();
+        const res = await PATCH(makeRequest({ connected: true, username: 'octocat' }), { params: {} } as never);
+        const body = await res.json();
+
+        expect(res.status).toBe(500);
+        expect(JSON.stringify(body)).not.toContain('internal-provider-payload');
+    });
+
+    it('succeeds on retry after a transient failure', async () => {
+        mockUpdate
+            .mockResolvedValueOnce({ error: { message: 'transient failure' } })
+            .mockResolvedValueOnce({ error: null });
+        const PATCH = await handler();
+
+        const first = await PATCH(makeRequest({ connected: true, username: 'octocat' }), { params: {} } as never);
+        expect(first.status).toBe(500);
+
+        const retry = await PATCH(makeRequest({ connected: true, username: 'octocat' }), { params: {} } as never);
+        const body = await retry.json();
+
+        expect(retry.status).toBe(200);
+        expect(body).toEqual({ githubConnected: true, githubUsername: 'octocat' });
+    });
+});
+
 // ── Issue #539 — Concurrent Request Race Condition Tests ──────────────────────
 //
 // Simulates multiple simultaneous GitHub OAuth token refresh requests to detect
@@ -303,7 +403,8 @@ describe('PATCH /api/auth/github-connection — Concurrent Race Condition Tests 
         ];
         const responses = await Promise.all(requests);
 
-        // Every request must resolve to a valid status without throwing
+        // Every request must resolve without throwing and return a valid status
+        expect(responses.every((r) => r.status === 200)).toBe(true);
         expect(responses.every((r) => [200, 400, 409, 500].includes(r.status))).toBe(true);
     });
 });

@@ -20,6 +20,9 @@ import { logger } from '@/lib/api/logger';
 const JOB_NAME = 'sync-deployment-status';
 const BATCH_SIZE = 10;
 const MAX_CONCURRENT = 5;
+const SYNC_TIMEOUT_MS = 15000;
+const MAX_SYNC_ATTEMPTS = 3;
+const NON_TERMINAL_STATUSES = ['building', 'queued', 'initializing'];
 
 async function handleSync(req: NextRequest) {
     try {
@@ -32,7 +35,7 @@ async function handleSync(req: NextRequest) {
         const { data: staleDeployments, error: fetchError } = await supabase
             .from('github_vercel_deployments')
             .select('vercel_deployment_id')
-            .eq('status', 'building')
+            .in('status', NON_TERMINAL_STATUSES)
             .lt('created_at', twoMinutesAgo);
 
         if (fetchError) {
@@ -100,7 +103,7 @@ async function handleSync(req: NextRequest) {
             error: error?.message || String(error),
         });
         return NextResponse.json(
-            { error: error.message || 'Sync failed' },
+            { error: 'Sync failed' },
             { status: 500 }
         );
     }
@@ -122,17 +125,11 @@ async function processBatchWithBackpressure(
     const promises = deployments.map((d) =>
         semaphore.acquire().then(async (release) => {
             try {
-                const deploymentId = d.vercel_deployment_id?.trim();
-                if (!deploymentId) {
-                    logger.warn('Skipping deployment with missing deployment id', {
-                        job: JOB_NAME,
-                    });
-                    failed++;
-                    return;
-                }
-
-                const result = await githubToVercelDeploymentService.syncDeploymentStatus(
-                    deploymentId
+                const result = await withTimeout(
+                    githubToVercelDeploymentService.syncDeploymentStatus(
+                        d.vercel_deployment_id
+                    ),
+                    SYNC_TIMEOUT_MS
                 );
                 if (result) {
                     synced++;
@@ -140,10 +137,11 @@ async function processBatchWithBackpressure(
                     failed++;
                 }
             } catch (err: any) {
-                if (isRateLimited(err)) {
-                    logger.warn('Deployment rate limited, will retry next cycle', {
+                if (isRateLimited(err) || isTimeout(err)) {
+                    logger.warn('Deployment sync deferred, will retry next cycle', {
                         job: JOB_NAME,
                         deploymentId: d.vercel_deployment_id,
+                        reason: isTimeout(err) ? 'timeout' : 'rate_limited',
                     });
                     rescheduled++;
                 } else {
@@ -208,6 +206,42 @@ function isRateLimited(err: any): boolean {
         err?.status === 429 ||
         err?.code === 'TOO_MANY_REQUESTS'
     );
+}
+
+/**
+ * Detect if an error is due to a sync timeout.
+ */
+function isTimeout(err: any): boolean {
+    return (
+        err?.code === 'ETIMEDOUT' ||
+        err?.name === 'TimeoutError' ||
+        err?.message?.includes('timeout')
+    );
+}
+
+/**
+ * Reject a promise if it does not settle within the given timeout.
+ */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            const timeoutError: any = new Error('Deployment sync timed out');
+            timeoutError.name = 'TimeoutError';
+            timeoutError.code = 'ETIMEDOUT';
+            reject(timeoutError);
+        }, ms);
+
+        promise.then(
+            (value) => {
+                clearTimeout(timer);
+                resolve(value);
+            },
+            (err) => {
+                clearTimeout(timer);
+                reject(err);
+            }
+        );
+    });
 }
 
 export const GET = withCronAuth(handleSync);
