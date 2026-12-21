@@ -407,6 +407,39 @@ export interface PaymentRequest {
     memo?: string;
 }
 
+export const PAYMENT_DECIMALS = 7;
+const PAYMENT_SCALE = 10n ** BigInt(PAYMENT_DECIMALS);
+const MAX_PAYMENT_STROOPS = 9223372036854775807n;
+
+export function validatePaymentAmount(amount: unknown): string {
+    if (typeof amount !== 'string' || amount.length === 0) {
+        throw new Error('Payment amount must be a non-empty string');
+    }
+    if (!/^\\d+(?:\\.\\d+)?$/.test(amount)) {
+        throw new Error('Payment amount must be a positive decimal');
+    }
+
+    const [wholePart, fractionalPart = ''] = amount.split('.');
+    if (fractionalPart.length > PAYMENT_DECIMALS) {
+        throw new Error('Payment amount supports at most ' + PAYMENT_DECIMALS + ' decimal places');
+    }
+
+    const normalizedWholePart = wholePart.replace(/^0+(?=\\d)/, '');
+    if (normalizedWholePart.length > 12) {
+        throw new Error('Payment amount exceeds the supported range');
+    }
+    const stroops =
+        BigInt(normalizedWholePart) * PAYMENT_SCALE +
+        BigInt(fractionalPart.padEnd(PAYMENT_DECIMALS, '0') || '0');
+    if (stroops === 0n) {
+        throw new Error('Payment amount must be greater than zero');
+    }
+    if (stroops > MAX_PAYMENT_STROOPS) {
+        throw new Error('Payment amount exceeds the supported range');
+    }
+    return amount;
+}
+
 export const MAX_MEMO_BYTES = 28;
 const memoEncoder = new TextEncoder();
 
@@ -430,7 +463,8 @@ export async function sendPayment(
     sourceKeypair: StellarSdk.Keypair,
     request: PaymentRequest
 ): Promise<StellarSdk.Horizon.HorizonApi.SubmitTransactionResponse> {
-    // Validate before network I/O so invalid memos fail deterministically.
+    // Validate before network I/O so invalid payments fail deterministically.
+    const amount = validatePaymentAmount(request.amount);
     const memo = validateMemo(request.memo);
     const account = await server.loadAccount(sourceKeypair.publicKey());
     const builder = new StellarSdk.TransactionBuilder(account, {
@@ -441,7 +475,7 @@ export async function sendPayment(
             StellarSdk.Operation.payment({
                 destination: request.destination,
                 asset: request.asset,
-                amount: request.amount,
+                amount,
             })
         )
         .setTimeout(30);

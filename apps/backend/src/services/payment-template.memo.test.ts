@@ -1,11 +1,12 @@
 // @vitest-environment node
 /**
- * Regression tests for memo handling in the generated payment-gateway
+ * Regression tests for validation in the generated payment-gateway
  * `src/lib/payment.ts` helper (issue #1638).
  *
  * The generated TypeScript is transpiled with esbuild and executed against a
- * mocked Stellar SDK so memo validation, memo attachment, and network failure
- * behavior are exercised at runtime rather than only by string matching.
+ * mocked Stellar SDK so amount and memo validation, transaction construction,
+ * and network failure behavior are exercised at runtime rather than only by
+ * string matching.
  */
 
 import { describe, it, expect, vi } from 'vitest';
@@ -119,7 +120,49 @@ async function loadGeneratedPayment(overrides: {
     };
 }
 
-describe('generated payment.ts memo handling', () => {
+describe('generated payment.ts validation', () => {
+    it('preserves valid payment precision and accepts the maximum Stellar amount', async () => {
+        for (const amount of ['0.0000001', '10.0000000', '922337203685.4775807']) {
+            const { mod, calls, request, sourceKeypair } = await loadGeneratedPayment();
+            await mod.sendPayment(sourceKeypair, { ...request, amount });
+            expect(calls.addOperation).toHaveBeenCalledWith({
+                type: 'payment',
+                destination: request.destination,
+                asset: request.asset,
+                amount,
+            });
+            expect(calls.submitTransaction).toHaveBeenCalledTimes(1);
+        }
+    });
+
+    it('rejects invalid payment amounts before any network call', async () => {
+        const { mod, calls, request, sourceKeypair } = await loadGeneratedPayment();
+        const invalidAmounts: Array<[unknown, string]> = [
+            ['', 'Payment amount must be a non-empty string'],
+            [' ', 'Payment amount must be a positive decimal'],
+            ['0', 'Payment amount must be greater than zero'],
+            ['0.0000000', 'Payment amount must be greater than zero'],
+            ['-1', 'Payment amount must be a positive decimal'],
+            ['+1', 'Payment amount must be a positive decimal'],
+            ['1e-7', 'Payment amount must be a positive decimal'],
+            ['.1', 'Payment amount must be a positive decimal'],
+            ['1.', 'Payment amount must be a positive decimal'],
+            ['1.00000001', 'Payment amount supports at most 7 decimal places'],
+            ['922337203685.4775808', 'Payment amount exceeds the supported range'],
+            ['922337203686', 'Payment amount exceeds the supported range'],
+            [1, 'Payment amount must be a non-empty string'],
+            [null, 'Payment amount must be a non-empty string'],
+        ];
+        for (const [amount, message] of invalidAmounts) {
+            await expect(
+                mod.sendPayment(sourceKeypair, { ...request, amount })
+            ).rejects.toThrow(message);
+        }
+        expect(calls.loadAccount).not.toHaveBeenCalled();
+        expect(calls.addOperation).not.toHaveBeenCalled();
+        expect(calls.submitTransaction).not.toHaveBeenCalled();
+    });
+
     it('attaches a valid text memo to the transaction', async () => {
         const { mod, calls, request, sourceKeypair } = await loadGeneratedPayment();
         const response = await mod.sendPayment(sourceKeypair, { ...request, memo: 'invoice-42' });
