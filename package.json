@@ -15,7 +15,7 @@
     },
     "devDependencies": {
         "@fast-check/vitest": "^0.4.1",
-        "@turbo/gen": "^1.11.2",
+        "@turbo/gen": "^2.11.17",
         "eslint": "^8.57.1",
         "eslint-config-prettier": "^10.2.0",
         "fast-check": "^4.6.0",
